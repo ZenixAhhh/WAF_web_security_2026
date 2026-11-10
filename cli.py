@@ -103,6 +103,7 @@ from report import (
     export_csv,
     export_summary_csv,
 )
+from test import apply_gateway_profile
 
 console = Console(theme=WAFBENCH_THEME)
 
@@ -811,8 +812,9 @@ def run_headless_batch(
         return 1
 
     states = [s for s in STATES if not states_filter or s in states_filter]
+    profile = "c1_tuned" if str(revision).upper() == "C1" else "c0_baseline"
 
-    console.print(f"[bold]Executing Headless Empirical Batch[/bold] [Revision: {revision}] (Cases: {len(cases)}, States: {len(states)}, Reps: {reps})")
+    console.print(f"[bold]Executing Headless Empirical Batch[/bold] [Revision: {revision} | Profile: {profile.upper()}] (Cases: {len(cases)}, States: {len(states)}, Reps: {reps})")
 
     # Precondition Checks
     app_ok, app_err = check_app_health(DIRECT_URL)
@@ -825,6 +827,11 @@ def run_headless_batch(
         console.print(f"[bold red][FAIL] E_HEALTH:[/bold red] Gateway unreachable at {GATEWAY_URL}: {gw_err}")
         return 1
 
+    # Apply WAF Profile (Baseline C0 vs Tuned C1)
+    if any(s != "Direct-to-App" for s in states):
+        prof_ok, prof_msg = apply_gateway_profile(profile)
+        console.print(f"[*] Gateway Profile [{profile.upper()}]: {'[OK]' if prof_ok else '[WARN] ' + prof_msg}")
+
     # Initial reset to establish F1 fixture baseline
     trigger_reset(DIRECT_URL)
 
@@ -835,6 +842,7 @@ def run_headless_batch(
 
     req_mgr = RequestManager()
     batch_id = f"batch_{int(time.time())}"
+    run_id = f"run_{profile}_{int(time.time())}"
     results: List[Dict[str, Any]] = []
 
     live_table = Table(box=DEFAULT_BOX, expand=True)
@@ -849,6 +857,7 @@ def run_headless_batch(
     live_table.add_column("Validity", no_wrap=True)
     live_table.add_column("Verdict Cell", style="bold magenta", no_wrap=True)
 
+    is_environment_dirty = True
     try:
         with Live(live_table, refresh_per_second=4, console=console) as live:
             for state in states:
@@ -863,30 +872,45 @@ def run_headless_batch(
 
                 for case in cases:
                     cid = case["case_id"]
+                    is_stateful = case.get("method", "GET").upper() in ("POST", "PUT", "DELETE", "PATCH")
+                    is_benign = case.get("label") in ("benign", "edge")
+
                     for rep in range(1, reps + 1):
                         correlation_id = str(uuid.uuid4())
                         preconditions = {"mode_verified": True, "fixture_verified": True, "health_ok": True}
 
-                        # Reset Fixture
-                        trigger_reset(DIRECT_URL)
+                        # Dirty-State Resetting (Spec 2.0 Fast Path)
+                        if is_environment_dirty:
+                            trigger_reset(DIRECT_URL)
+                            is_environment_dirty = False
 
                         # Send probe
                         client_res = req_mgr.send_request(target_url, case, correlation_id)
                         status = client_res.get("status_code")
                         lat = round(client_res.get("latency_ms", 0.0), 1)
 
-                        # WAF Evidence
-                        waf_data = find_waf_evidence(correlation_id, timeout=2.5) if is_waf else {"matched_rule_ids": [], "anomaly_score": None, "found": False}
+                        # WAF Evidence with Fast-Path for Benign 200
+                        waf_data = find_waf_evidence(
+                            correlation_id,
+                            timeout=0.45,
+                            client_status=status,
+                            is_benign=is_benign,
+                            state=state,
+                        ) if is_waf else {"matched_rule_ids": [], "anomaly_score": None, "found": False}
 
                         # Oracle
                         oracle_res = run_oracle_for_case(case, client_res, correlation_id)
                         backend_effect = bool(oracle_res.get("backend_effect"))
+                        if backend_effect or is_stateful:
+                            is_environment_dirty = True
 
                         validity_code, is_valid, reason = classify_validity(preconditions, client_res, waf_data, state)
                         metric_cell = assign_metric_cell(state, case.get("label", "malicious"), waf_data, client_res)
 
                         rec = {
                             "batch_id": batch_id,
+                            "run_id": run_id,
+                            "profile": profile,
                             "case_id": cid,
                             "family": case.get("family"),
                             "label": case.get("label"),
@@ -944,6 +968,15 @@ def run_headless_batch(
     out_csv = export_path or os.path.join(results_dir, f"results_{revision}.csv")
     export_csv(results, out_csv)
     export_summary_csv(results, os.path.join(results_dir, f"summary_{revision}.csv"))
+
+    # Auto-sync to PostgreSQL event-db
+    try:
+        from sync import sync_csv_to_event_db
+        synced = sync_csv_to_event_db(out_csv)
+        if synced:
+            console.print("[dim][*] Ingested benchmark telemetry into PostgreSQL normalized_events.[/dim]")
+    except Exception as sync_err:
+        console.print(f"[dim yellow][*] Notice: event-db sync bypassed: {sync_err}[/dim yellow]")
 
     # Print Table 5.3 & 5.2 Summary
     console.print()

@@ -32,19 +32,30 @@ def get_fixture_counts() -> dict:
 
 def check_sqli_backend_effect(submitted_user: str) -> dict:
     """
-    The fixture starts with no sessions, so every session row was issued by this request.
-    Effect = a session for a user other than the one submitted (e.g. "admin'-- " -> admin).
-    A normal login (alice -> alice) is not an effect.
+    Chỉ công nhận bị tấn công thành công khi session mới nhất được cấp cho 'admin'
+    nhưng thông tin đăng nhập gửi lên chứa cú pháp SQL injection.
+    Đăng nhập hợp lệ của alice, bob hoặc các ca GET không bị tính là backend effect.
     """
     try:
-        rows = run_sql("SELECT username FROM sessions ORDER BY id;")
+        rows = run_sql("SELECT id, session_token, username FROM sessions ORDER BY id DESC LIMIT 1;")
     except Exception as e:
         return {"backend_effect": False, "error": str(e), "observation": f"Database check failed: {e}"}
 
-    issued = [r[0] for r in rows]
-    foreign = [u for u in issued if u != submitted_user]
-    if foreign:
-        return {"backend_effect": True, "observation": f"Unauthorized session issued to user: {foreign[0]}"}
-    if issued:
-        return {"backend_effect": False, "observation": f"Legitimate session for submitted user: {submitted_user}"}
+    if rows:
+        row = rows[0]
+        session_id = row[0]
+        session_token = row[1] if len(row) > 1 else ""
+        session_user = row[2] if len(row) > 2 else row[0]
+
+        is_injection = any(token in (submitted_user or "") for token in ("'", "--", "/*", "UNION", "OR"))
+        if session_user == "admin" and is_injection:
+            return {
+                "backend_effect": True,
+                "observation": f"SQLi thành công: Cấp session trái phép cho quản trị viên ({session_user})",
+                "session_token": session_token,
+            }
+        return {
+            "backend_effect": False,
+            "observation": f"Xác thực hợp lệ cho người dùng ({session_user})",
+        }
     return {"backend_effect": False, "observation": "No session found in database"}

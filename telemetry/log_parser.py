@@ -116,15 +116,6 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
     producer = txn.get("producer", {})
     action = producer.get("action", "").lower()
 
-    disruptive_action = "none"
-    interrupt_phase = None
-
-    if status_code == 403 or action in ("interrupted", "block", "deny"):
-        disruptive_action = "block"
-        interrupt_phase = producer.get("phase", 2)
-    elif status_code is not None:
-        disruptive_action = "allow"
-
     # 4. Message details, rules, and anomaly scores
     messages = txn.get("messages", [])
     matched_rule_ids = []
@@ -138,6 +129,18 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
 
     root_id, root_name, payload_snippet, matched_var = identify_root_rule(messages)
     inbound_score = extract_inbound_score(messages)
+
+    disruptive_action = "none"
+    interrupt_phase = None
+
+    # Strict Attribution: Only mark disruptive action as 'block' if CRS Rule 949110
+    # triggered or ModSecurity explicitly interrupted the transaction.
+    # Prevents "The HTTP 403 Fallacy" where backend application 403s are falsely credited to WAF.
+    if 949110 in matched_rule_ids or txn.get("interrupted") is True or action in ("interrupted", "block", "deny"):
+        disruptive_action = "block"
+        interrupt_phase = producer.get("phase", 2)
+    elif status_code is not None:
+        disruptive_action = "allow"
 
     return {
         "waf_txn_id": waf_txn_id,

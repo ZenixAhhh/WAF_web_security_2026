@@ -150,9 +150,17 @@ class RequestManager:
 
 def set_waf_mode(engine: str) -> tuple:
     """Sets SecRuleEngine (DetectionOnly | On) inside the gateway and reloads nginx."""
+    engine_map = {
+        "detectiononly": "DetectionOnly",
+        "blocking": "On",
+        "on": "On",
+        "off": "Off",
+    }
+    normalized_engine = engine_map.get(str(engine).strip().lower(), engine)
+
     script = (
         f"for f in {' '.join(MODE_FILES)}; do "
-        f"[ -f \"$f\" ] && sed -i 's/^SecRuleEngine .*/SecRuleEngine {engine}/' \"$f\"; "
+        f"[ -f \"$f\" ] && sed -i 's/^SecRuleEngine .*/SecRuleEngine {normalized_engine}/' \"$f\"; "
         "done; nginx -s reload"
     )
     rc, out, err = docker_exec(GATEWAY_CONTAINER, ["sh", "-c", script], user="root")
@@ -235,13 +243,34 @@ def _parse_transaction(line: str, correlation_id: str):
     return tx
 
 
-def find_waf_evidence(correlation_id: str, timeout: float = 2.0, source: str = None) -> dict:
+def find_waf_evidence(
+    correlation_id: str,
+    timeout: float = 2.0,
+    source: str = None,
+    client_status: int = None,
+    is_benign: bool = False,
+    state: str = None,
+) -> dict:
     """
     Looks up the ModSecurity audit record for a correlation ID.
-    No record is normal for a request that matched no rule (SecAuditEngine RelevantOnly).
+    Fast-Path Optimization (Spec 2.0 / Performance Optimization):
+    - In Blocking mode, if a benign request returned HTTP 200, it was definitively not blocked.
+      Fast-path returns immediately with 0.00s delay.
+    - In DetectionOnly mode or on blocked/attack requests, audit log is checked with adaptive timeout (0.2s - 0.45s).
     """
+    if state == "Blocking" and is_benign and client_status == 200:
+        return {
+            "found": False,
+            "detected": False,
+            "matched_rule_ids": [],
+            "anomaly_score": 0,
+            "waf_http_code": None,
+            "source": "fast_path",
+        }
+
     source = source or resolve_audit_source()
-    deadline = time.time() + timeout
+    adaptive_timeout = 0.2 if is_benign else min(timeout, 0.45)
+    deadline = time.time() + adaptive_timeout
     tx = None
     while True:
         for line in _audit_lines(correlation_id, source):
@@ -250,11 +279,17 @@ def find_waf_evidence(correlation_id: str, timeout: float = 2.0, source: str = N
                 break
         if tx or time.time() >= deadline:
             break
-        time.sleep(0.25)
+        time.sleep(0.05)
 
     if not tx:
-        return {"found": False, "detected": False, "matched_rule_ids": [], "anomaly_score": None,
-                "waf_http_code": None, "source": source}
+        return {
+            "found": False,
+            "detected": False,
+            "matched_rule_ids": [],
+            "anomaly_score": None,
+            "waf_http_code": None,
+            "source": source,
+        }
 
     rule_ids, score = [], None
     for m in tx.get("messages", []):

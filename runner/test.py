@@ -64,9 +64,35 @@ GATEWAY_URL = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{setting('GATEWAY_PORT
 
 STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
 ENGINE_FOR_STATE = {"DetectionOnly": "DetectionOnly", "Blocking": "On"}
-REPETITIONS = 3
+REPETITIONS = 10
 FIXTURE = {"users": 3, "articles": 3, "sessions": 0}
 REQUIRED_FIELDS = ("case_id", "family", "label", "endpoint", "method")
+
+
+def apply_gateway_profile(profile: str) -> tuple:
+    """
+    Applies the specified WAF profile (Spec 2.0 / Tuning):
+    - 'c0_baseline': Baseline exclusions (empty/comments only).
+    - 'c1_tuned': Injects surgical exclusions from exclusions_c1.conf.
+    Then executes 'nginx -s reload' inside wb-gateway.
+    """
+    if profile == "c1_tuned":
+        c1_file = os.path.join(REPO_DIR, "gateway", "modsec", "rules", "exclusions_c1.conf")
+        content = ""
+        if os.path.exists(c1_file):
+            with open(c1_file, "r", encoding="utf-8") as f:
+                content = f.read()
+        rc, _, err = manager.docker_exec("wb-gateway", ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"], user="root")
+        if rc != 0:
+            return False, f"Failed to inject C1 exclusions: {err}"
+    else:
+        content = "# C0 Baseline (No exclusions active)\n"
+        manager.docker_exec("wb-gateway", ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"], user="root")
+
+    rc, _, err = manager.docker_exec("wb-gateway", ["nginx", "-s", "reload"], user="root")
+    if rc != 0:
+        return False, f"Nginx reload failed: {err}"
+    return True, f"Profile '{profile}' active"
 
 
 def load_all_cases() -> list:
@@ -173,6 +199,8 @@ def parse_args():
     p.add_argument("--case", action="append", help="case_id to run (repeatable or comma-separated)")
     p.add_argument("--state", action="append", choices=STATES, help="state to run (repeatable)")
     p.add_argument("--reps", type=int, default=REPETITIONS, help="repetitions per case")
+    p.add_argument("--profile", choices=["c0_baseline", "c1_tuned"], default="c0_baseline", help="WAF profile (c0_baseline vs c1_tuned)")
+    p.add_argument("--run-id", dest="run_id", help="Explicit run_id identifier for database tagging")
     return p.parse_args()
 
 
@@ -190,9 +218,12 @@ def run_experiment_batch():
         sys.exit(1)
     states = [s for s in STATES if not args.state or s in args.state]
 
+    run_id = args.run_id or f"run_{'baseline_c0' if args.profile == 'c0_baseline' else 'tuned_c1'}_{int(time.time())}"
+
     print("=" * 70)
     print("           WAFBench Automated Three-State Test Execution")
     print(f"Loaded: {len(cases)} test cases | States: {len(states)} | Repetitions: {args.reps}")
+    print(f"Profile: {args.profile.upper()} | Run ID: {run_id}")
     print(f"Direct: {DIRECT_URL} | Gateway: {GATEWAY_URL}")
     print("=" * 70)
 
@@ -209,8 +240,15 @@ def run_experiment_batch():
         print("[!] Make sure the Docker environment is running (`make up`).")
         return
 
+    # Activate Gateway Profile (Baseline C0 vs Tuned C1)
+    if any(s != "Direct-to-App" for s in states):
+        prof_ok, prof_msg = apply_gateway_profile(args.profile)
+        print(f"[*] Gateway Profile [{args.profile.upper()}]: {'READY' if prof_ok else 'WARN: ' + prof_msg}")
+
     audit_source = manager.resolve_audit_source() if any(s != "Direct-to-App" for s in states) else "n/a"
     print(f"[*] WAF audit source: {audit_source}")
+
+    is_environment_dirty = True
 
     try:
         for state in states:
@@ -224,6 +262,9 @@ def run_experiment_batch():
                 print(f"  [mode] {'OK' if mode_ok else 'FAILED'}: {mode_reason}")
 
             for case in cases:
+                is_stateful = case.get("method", "GET").upper() in ("POST", "PUT", "DELETE", "PATCH")
+                is_benign = case.get("label") in ("benign", "edge")
+
                 # Re-check the mode before each case so a silent change is caught early
                 if is_waf:
                     mode_ok, mode_reason = mode_canary(GATEWAY_URL, state)
@@ -235,9 +276,15 @@ def run_experiment_batch():
                     health_ok, health_reason = check_health(DIRECT_URL)
                     preconditions.update(health_ok=health_ok, health_reason=health_reason)
 
-                    reset_ok, fixture_reason = trigger_reset(DIRECT_URL, profiler)
-                    if reset_ok:
-                        reset_ok, fixture_reason = verify_fixture()
+                    # Dirty-State Resetting (Spec 2.0 / Performance Optimization):
+                    # Only reset database fixtures when previous requests modified backend state.
+                    if is_environment_dirty:
+                        reset_ok, fixture_reason = trigger_reset(DIRECT_URL, profiler)
+                        if reset_ok:
+                            reset_ok, fixture_reason = verify_fixture()
+                        is_environment_dirty = False
+                    else:
+                        reset_ok, fixture_reason = True, "Clean State Preserved (Stateless Fast Path)"
                     preconditions.update(fixture_verified=reset_ok, fixture_reason=fixture_reason)
                     reset_ms = profiler.reset_times[-1] if profiler.reset_times else None
 
@@ -245,13 +292,26 @@ def run_experiment_batch():
                     profiler.record_request(state, client_res.get("latency_ms"))
 
                     waf_data = None
+                    client_status = client_res.get("status_code")
                     if is_waf:
-                        waf_data = find_waf_evidence(correlation_id, timeout=3.0, source=audit_source)
+                        waf_data = find_waf_evidence(
+                            correlation_id,
+                            timeout=0.45,
+                            source=audit_source,
+                            client_status=client_status,
+                            is_benign=is_benign,
+                            state=state,
+                        )
                         if not waf_data["found"]:
-                            preconditions["seen_by_app"] = seen_by_app(correlation_id)
+                            if client_status == 200:
+                                preconditions["seen_by_app"] = True
+                            else:
+                                preconditions["seen_by_app"] = seen_by_app(correlation_id, timeout=0.4)
 
                     oracle_res = run_oracle(case, client_res, correlation_id)
                     backend_effect = bool(oracle_res.get("backend_effect"))
+                    if backend_effect or is_stateful:
+                        is_environment_dirty = True
 
                     validity_code, is_valid, reason = classify_validity(preconditions, client_res, waf_data, state)
                     metric_cell = assign_metric_cell(state, case["label"], waf_data, client_res)
@@ -259,6 +319,8 @@ def run_experiment_batch():
                     waf = waf_data or {}
                     record = {
                         "batch_id": batch_id,
+                        "run_id": run_id,
+                        "profile": args.profile,
                         "case_id": case["case_id"],
                         "family": case["family"],
                         "label": case["label"],

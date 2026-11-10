@@ -29,6 +29,7 @@ CREATE TABLE normalized_events (
     method VARCHAR(16),                             -- HTTP method (GET, POST)
     endpoint TEXT,                                  -- Target URI path (/login, /search, etc.)
     client_status INT,                              -- HTTP status code observed by client (200, 403, etc.)
+    latency_ms DOUBLE PRECISION,                    -- Round-trip request latency observed by client in ms
     request_sha256 VARCHAR(64),                     -- SHA-256 fingerprint of request payload
     response_body_snippet TEXT,                     -- Snippet of HTTP response body received by client
 

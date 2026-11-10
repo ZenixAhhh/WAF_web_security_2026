@@ -863,7 +863,8 @@ class PostingStudioView(Container):
 
     @work(thread=True)
     def _toggle_mode_worker(self, target_mode: str) -> None:
-        ok, msg = set_waf_mode(target_mode)
+        engine_val = "On" if target_mode == "Blocking" else "DetectionOnly"
+        ok, msg = set_waf_mode(engine_val)
         self.app.call_from_thread(self._finish_mode_toggle, target_mode, ok, msg)
 
     def _finish_mode_toggle(self, new_mode: str, ok: bool, msg: str) -> None:

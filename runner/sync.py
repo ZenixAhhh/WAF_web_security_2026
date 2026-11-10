@@ -27,17 +27,19 @@ def sync_csv_to_event_db(csv_file: str) -> bool:
             return "'" + str(val).replace("'", "''") + "'"
 
         client_status = "NULL" if pd.isna(r.get("client_status")) else str(int(r.get("client_status")))
+        latency_val = "NULL" if pd.isna(r.get("latency_ms")) else str(round(float(r.get("latency_ms")), 2))
         backend_effect = "true" if r.get("backend_effect") is True or str(r.get("backend_effect")).lower() == "true" else "false"
 
         state = str(r.get('state', ''))
         validity = str(r.get('validity', 'VALID'))
         verdict = "'PASS'" if validity == "VALID" else esc(validity)
         metric_cell = "'BASELINE_OK'" if state == "Direct-to-App" and validity == "VALID" else "'PENDING_TELEMETRY'"
+        run_id_val = r.get("run_id") or r.get("batch_id")
 
         row_tuple = (
-            f"({esc(r.get('batch_id'))}, {esc(r.get('batch_id'))}, {esc(r.get('case_id'))}, "
+            f"({esc(run_id_val)}, {esc(r.get('batch_id'))}, {esc(r.get('case_id'))}, "
             f"{esc(r.get('family'))}, {esc(r.get('label'))}, {esc(r.get('state'))}, "
-            f"{int(r.get('repetition', 1))}, {esc(r.get('correlation_id'))}, {client_status}, "
+            f"{int(r.get('repetition', 1))}, {esc(r.get('correlation_id'))}, {client_status}, {latency_val}, "
             f"{esc(r.get('request_sha256'))}, {backend_effect}, {esc(r.get('oracle_observation'))}, "
             f"{esc(validity)}, {esc(r.get('invalid_reason'))}, {verdict}, {metric_cell})"
         )
@@ -46,7 +48,7 @@ def sync_csv_to_event_db(csv_file: str) -> bool:
     sql = f"""
     INSERT INTO normalized_events (
         run_id, batch_id, case_id, family_id, label, state, repetition, correlation_id,
-        client_status, request_sha256, backend_effect, oracle_observation, validity, invalid_reason, verdict, metric_cell
+        client_status, latency_ms, request_sha256, backend_effect, oracle_observation, validity, invalid_reason, verdict, metric_cell
     ) VALUES {','.join(values)}
     ON CONFLICT (correlation_id) DO UPDATE SET
         run_id = EXCLUDED.run_id,
@@ -57,6 +59,7 @@ def sync_csv_to_event_db(csv_file: str) -> bool:
         state = EXCLUDED.state,
         repetition = EXCLUDED.repetition,
         client_status = EXCLUDED.client_status,
+        latency_ms = EXCLUDED.latency_ms,
         request_sha256 = EXCLUDED.request_sha256,
         backend_effect = EXCLUDED.backend_effect,
         oracle_observation = EXCLUDED.oracle_observation,
@@ -68,7 +71,7 @@ def sync_csv_to_event_db(csv_file: str) -> bool:
 
     try:
         proc = subprocess.run(
-            ["docker", "exec", "-i", "wb-event-db", "psql", "-U", "telemetry_user", "-d", "wafbench_events"],
+            ["docker", "exec", "-i", "wb-event-db", "psql", "-U", "telemetry_user", "-d", "wafbench_events", "-v", "ON_ERROR_STOP=1"],
             input=sql.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

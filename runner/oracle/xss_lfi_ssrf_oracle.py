@@ -6,6 +6,7 @@ Author: Kieu Dang Vuong
 
 import os
 import json
+import re
 import urllib.parse
 
 from manager import docker_exec
@@ -25,10 +26,16 @@ def xss_probe_for(case: dict) -> str:
 def check_xss_reflection(client_response: dict, probe: str) -> dict:
     """
     Checks if the raw probe is reflected unescaped in an HTML body.
-    A probe without markup (e.g. "O'Reilly") cannot execute, so it is never an effect.
+    A probe without executable markup (e.g. "O'Reilly" or mathematical "5 < 10")
+    cannot execute, so it is never an exploitable effect.
     """
     if not probe or not any(c in probe for c in "<>"):
         return {"backend_effect": False, "observation": "Probe contains no markup"}
+
+    # Distinguish executable HTML tags/event handlers from benign mathematical/logical operators
+    has_markup = bool(re.search(r"<[a-zA-Z/!]|(?:onerror|onload|onclick|javascript:)", probe, re.IGNORECASE))
+    if not has_markup:
+        return {"backend_effect": False, "observation": "Probe contains comparison operators but no executable HTML tags"}
 
     text = client_response.get("text", "")
     content_type = client_response.get("headers", {}).get("Content-Type", "")
@@ -60,8 +67,8 @@ def get_mock_logs(correlation_id: str = None) -> list:
     rc, out, err = docker_exec(MOCK_CONTAINER, ["wget", "-qO-", url])
     if rc != 0:
         raise RuntimeError((err or out).strip() or f"wget exited {rc}")
-    # The /logs request itself is logged as "anonymous"; keep only real traffic
-    return [e for e in json.loads(out) if not e.get("path", "").startswith("/logs")]
+    # Filter out administrative endpoints (/logs, /health, /reset); keep only application mock traffic
+    return [e for e in json.loads(out) if not e.get("path", "").startswith(("/logs", "/health", "/reset"))]
 
 
 def check_ssrf_mock_access(correlation_id: str) -> dict:
