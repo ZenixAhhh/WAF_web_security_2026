@@ -495,16 +495,18 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
 
 def render_ascii_donut_chart(
     slices: List[Tuple[str, int, str, str]],
-    radius: float = 13.0,
-    r_inner: float = 7.5,
+    radius: float = 16.0,
+    r_inner: float = 8.5,
     font_aspect: float = 2.05,
+    include_callouts: bool = True,
 ) -> Text:
     """
     Renders an ultra-smooth, mathematically circular 2D Donut Chart (Pie Chart with hollow core)
-    identical to modern web analytics dashboards.
+    with sector callout pointer lines, identical to high-end web analytics dashboards.
     Uses sub-pixel Unicode Braille dot rasterization (2x4 dots per character cell) with
     isotropic terminal font aspect-ratio correction, producing a true 1:1 circular donut ring
-    with solid colored sectors and rounded inner/outer perimeters.
+    with solid colored sectors, rounded inner/outer perimeters, and directional pointer lines
+    annotating each metric slice.
     slices: [(name, count, color, char), ...]
     """
     DOT_MAP = [
@@ -524,15 +526,33 @@ def render_ascii_donut_chart(
     cy = (total_dots_y - 1) / 2.0
 
     total = sum(s[1] for s in slices)
-    thresholds: List[Tuple[float, str, str, int]] = []
+
+    tp = sum(s[1] for s in slices if "TP" in s[0] or "Blocked" in s[0])
+    tn = sum(s[1] for s in slices if "TN" in s[0] or "Clean" in s[0])
+    fp = sum(s[1] for s in slices if "FP" in s[0] or "False" in s[0])
+    fn = sum(s[1] for s in slices if "FN" in s[0] or "Missed" in s[0])
+
+    # Clockwise sectors starting from 12 o'clock matching reference dashboard layout:
+    # 1. TP (Blue/Cyan): Right sector (12 to ~4 o'clock)
+    # 2. FN (Magenta/Purple): Bottom sector (~4 to ~6 o'clock)
+    # 3. TN (Teal/Green): Left sector (~6 to ~10 o'clock)
+    # 4. FP (Gold/Yellow): Top-Left sector (~10 to 12 o'clock)
+    donut_slices = [
+        ("TP", tp, "bright_cyan"),
+        ("FN", fn, "bright_magenta"),
+        ("TN", tn, "bright_green"),
+        ("FP", fp, "bright_yellow"),
+    ]
+
+    thresholds: List[Tuple[float, str]] = []
     if total > 0:
         cum = 0.0
-        for name, val, color, char in slices:
+        for name, val, color in donut_slices:
             if val > 0:
                 cum += (val / total) * 2 * math.pi
-                thresholds.append((cum, color, name, val))
+                thresholds.append((cum, color))
     else:
-        thresholds.append((2 * math.pi, "dim", "Empty", 0))
+        thresholds.append((2 * math.pi, "dim"))
 
     grid = [[(0, None) for _ in range(w_chars)] for _ in range(h_chars)]
 
@@ -556,7 +576,7 @@ def render_ascii_donut_chart(
                         if angle < 0:
                             angle += 2 * math.pi
                         chosen_color = thresholds[0][1]
-                        for th, col, _, _ in thresholds:
+                        for th, col in thresholds:
                             if angle <= th + 1e-5:
                                 chosen_color = col
                                 break
@@ -564,7 +584,7 @@ def render_ascii_donut_chart(
             dom_color = max(color_counts.items(), key=lambda kv: kv[1])[0] if color_counts else None
             grid[cy_char][cx_char] = (cell_val, dom_color)
 
-    out: List[str] = []
+    donut_lines: List[str] = []
     for row in grid:
         line_str = ""
         for val, col in row:
@@ -572,14 +592,53 @@ def render_ascii_donut_chart(
                 line_str += f"[{col}]{chr(0x2800 + val)}[/]"
             else:
                 line_str += " "
-        out.append(line_str)
+        donut_lines.append(line_str)
 
-    while out and not out[0].strip():
-        out.pop(0)
-    while out and not out[-1].strip():
-        out.pop()
+    while donut_lines and not Text.from_markup(donut_lines[0]).plain.strip():
+        donut_lines.pop(0)
+    while donut_lines and not Text.from_markup(donut_lines[-1]).plain.strip():
+        donut_lines.pop()
 
-    return Text.from_markup("\n".join(out))
+    if not include_callouts:
+        return Text.from_markup("\n".join(donut_lines))
+
+    pct_tp = (tp / total * 100.0) if total > 0 else 0.0
+    pct_tn = (tn / total * 100.0) if total > 0 else 0.0
+    pct_fp = (fp / total * 100.0) if total > 0 else 0.0
+    pct_fn = (fn / total * 100.0) if total > 0 else 0.0
+
+    left_side = [
+        f" [bright_yellow]False Alarms (FP):[/]       ",
+        f" [bold white]{fp:>2}[/] [dim]({pct_fp:>4.1f}%)[/] ────────┐      ",
+        f"                     └───[bright_yellow]─[/]  ",
+        f"                            ",
+        f" [bright_green]Clean Benign (TN):[/]       ",
+        f" [bold white]{tn:>2}[/] [dim]({pct_tn:>4.1f}%)[/] ─────────────[bright_green]─[/]",
+        f"                            ",
+        f"                            ",
+        f"                            ",
+    ]
+
+    right_side = [
+        f"",
+        f"",
+        f"[bright_cyan]─[/]───┐ [bright_cyan]Blocked Attacks (TP):[/]",
+        f"    └── [bold white]{tp}[/] [dim]({pct_tp:.1f}%)[/]",
+        f"",
+        f"[bright_magenta]─[/]───┐ [bright_magenta]Missed Attacks (FN):[/]",
+        f"    └── [bold white]{fn}[/] [dim]({pct_fn:.1f}%)[/]",
+        f"",
+        f"",
+    ]
+
+    combined = []
+    for i in range(len(donut_lines)):
+        l = left_side[i] if i < len(left_side) else " " * 28
+        d = donut_lines[i]
+        r = right_side[i] if i < len(right_side) else ""
+        combined.append(f"{l} {d} {r}")
+
+    return Text.from_markup("\n".join(combined))
 
 
 def render_metric_gauge(label: str, val: float, color: str, width: int = 16) -> str:
@@ -765,43 +824,42 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
     cur_fpr = fpr_series[-1] if fpr_series else 0.0
     total_runs = len(history_records)
 
-    # 2. Donut/Pie Chart slices (TP, TN, FP, FN)
+    # 2. Donut Chart with Callout Pointer Lines (matching reference dashboard)
     donut_slices = [
         ("Blocked Attacks (TP)", tp_b, "bright_cyan", "█"),
         ("Clean Benign (TN)", tn_b, "bright_green", "▓"),
         ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
         ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
     ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=13.0, r_inner=7.5)
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=16.0, r_inner=8.5, include_callouts=True)
 
-    # 3. Top Layout: Donut Chart on Left + Gauges & Slices on Right
-    top_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
-    top_t.add_column("Donut", width=22, no_wrap=True, justify="center")
-    top_t.add_column("Stats", style="white")
+    # 3. Top Layout: Donut Chart with Callouts + Centered Gauges
+    top_grid = Table.grid(expand=True)
+    top_grid.add_row(donut_chart)
 
-    pct_tp = (tp_b / total_runs * 100.0) if total_runs > 0 else 0.0
-    pct_tn = (tn_b / total_runs * 100.0) if total_runs > 0 else 0.0
-    pct_fp = (fp_b / total_runs * 100.0) if total_runs > 0 else 0.0
-    pct_fn = (fn_b / total_runs * 100.0) if total_runs > 0 else 0.0
+    gauges_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
+    gauges_t.add_column("DR", justify="center")
+    gauges_t.add_column("BR", justify="center")
+    gauges_t.add_column("FPR", justify="center")
 
-    stats_lines = [
-        "[bold white]SECURITY VERDICT PIE CHART & PERFORMANCE GAUGES[/bold white]\n",
-        render_metric_gauge("DR (Detection)", cur_dr, "bright_cyan", width=16),
-        render_metric_gauge("BR (Blocking)", cur_br, "bright_yellow", width=16),
-        render_metric_gauge("FPR (False Alarm)", cur_fpr, "bright_red", width=16),
-        "\n" + "─" * 48,
-        "[bold]Verdict Breakdown:[/bold]\n"
-        f"  [bright_cyan]██[/] [bold]TP:[/] {tp_b} ({pct_tp:.1f}%)    "
-        f"[bright_green]▓▓[/] [bold]TN:[/] {tn_b} ({pct_tn:.1f}%)\n"
-        f"  [bright_yellow]▒▒[/] [bold]FP:[/] {fp_b} ({pct_fp:.1f}%)    "
-        f"[bright_red]░░[/] [bold]FN:[/] {fn_b} ({pct_fn:.1f}%)\n",
-        f"[dim]Total Executed: {total_runs} run(s)  •  Dataset Progress: Step t = 1..{total_runs}[/dim]",
-    ]
-    top_t.add_row(donut_chart, Text.from_markup("\n".join(stats_lines)))
+    gauges_t.add_row(
+        render_metric_gauge("DR (Detection)", cur_dr, "bright_cyan", width=14),
+        render_metric_gauge("BR (Blocking)", cur_br, "bright_yellow", width=14),
+        render_metric_gauge("FPR (False Alarm)", cur_fpr, "bright_red", width=14),
+    )
+
+    top_grid.add_row(Text.from_markup(""))
+    top_grid.add_row(gauges_t)
+    top_grid.add_row(
+        Text.from_markup(
+            f"\n[dim]────────────────────────────────────────────────────────────────────────────────────────────\n"
+            f"Total Executed: {total_runs} run(s)  •  Dataset Progress: Step t = 1..{total_runs}[/dim]"
+        )
+    )
 
     donut_panel = Panel(
-        top_t,
-        title="[bold]SECURITY VERDICT DISTRIBUTION (PIE & DONUT GAUGES)[/bold]",
+        top_grid,
+        title="[bold]SECURITY VERDICT DISTRIBUTION (DASHBOARD DONUT CHART)[/bold]",
         box=DEFAULT_BOX,
     )
 
