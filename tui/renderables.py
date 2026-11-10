@@ -495,15 +495,16 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
 
 def render_ascii_donut_chart(
     slices: List[Tuple[str, int, str, str]],
-    radius: float = 15.5,
-    aspect: float = 1.08,
-    thickness: float = 1.4,
+    radius: float = 13.0,
+    r_inner: float = 7.5,
+    font_aspect: float = 2.05,
 ) -> Text:
     """
-    Renders an ultra-smooth, mathematically circular 2D Donut/Pie Chart using sub-pixel
-    Unicode Braille curve rasterization (2x4 dots per character cell).
-    Corrects for monospace font aspect ratio to provide true circular geometry with sleek,
-    thin ring aesthetics.
+    Renders an ultra-smooth, mathematically circular 2D Donut Chart (Pie Chart with hollow core)
+    identical to modern web analytics dashboards.
+    Uses sub-pixel Unicode Braille dot rasterization (2x4 dots per character cell) with
+    isotropic terminal font aspect-ratio correction, producing a true 1:1 circular donut ring
+    with solid colored sectors and rounded inner/outer perimeters.
     slices: [(name, count, color, char), ...]
     """
     DOT_MAP = [
@@ -512,8 +513,9 @@ def render_ascii_donut_chart(
         [0x04, 0x20],
         [0x40, 0x80],
     ]
-    w_chars = int(math.ceil(2 * (radius + 2) / 2))
-    h_chars = int(math.ceil(2 * (radius / aspect + 2) / 4))
+    dot_aspect = font_aspect / 2.0
+    w_chars = int(math.ceil(2 * (radius + 1.0) / 2))
+    h_chars = int(math.ceil(2 * (radius / dot_aspect + 1.0) / 4))
 
     total_dots_x = w_chars * 2
     total_dots_y = h_chars * 4
@@ -544,10 +546,10 @@ def render_ascii_donut_chart(
                     dot_y = cy_char * 4 + dy
 
                     px = dot_x - cx
-                    py = (dot_y - cy) * aspect
+                    py = (dot_y - cy) * dot_aspect
                     dist = math.hypot(px, py)
 
-                    if (radius - thickness) <= dist <= radius:
+                    if r_inner <= dist <= radius:
                         cell_val |= DOT_MAP[dy][dx]
                         # Clockwise angle starting from 12 o'clock (top)
                         angle = math.atan2(px, -py)
@@ -770,7 +772,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
         ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
     ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=15.5, aspect=1.08, thickness=1.4)
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=13.0, r_inner=7.5)
 
     # 3. Top Layout: Donut Chart on Left + Gauges & Slices on Right
     top_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
