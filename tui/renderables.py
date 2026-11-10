@@ -9,6 +9,7 @@ Adheres strictly to document/wafbench_agent_tui_guide.md (Section 3.3).
 
 import os
 import sys
+import math
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -30,6 +31,7 @@ __all__ = [
     "build_three_state_table",
     "build_three_tier_inspector",
     "build_metrics_summary_panel",
+    "render_ascii_donut_chart",
     "render_connected_ascii_chart",
     "render_family_bars",
     "build_run_history_panel",
@@ -491,6 +493,76 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
     )
 
 
+def render_ascii_donut_chart(
+    slices: List[Tuple[str, int, str, str]],
+    radius: int = 4,
+    aspect: float = 1.8,
+) -> Text:
+    """
+    Renders pure ASCII/Unicode 2D circular Donut/Pie Chart for verdict distributions.
+    slices: [(name, count, color, char), ...]
+    Guaranteed clean circular geometry without ellipsis truncation.
+    """
+    total = sum(s[1] for s in slices)
+    r_y = radius
+    r_x = int(radius * aspect)
+    lines: List[str] = []
+
+    if total <= 0:
+        for y in range(-r_y, r_y + 1):
+            line: List[str] = []
+            for x in range(-r_x, r_x + 1):
+                norm_x = x / aspect
+                d_sq = norm_x * norm_x + y * y
+                if 1.5 <= d_sq <= radius * radius + 0.3:
+                    line.append("[dim]░[/dim]")
+                else:
+                    line.append(" ")
+            lines.append("".join(line))
+        return Text.from_markup("\n".join(lines))
+
+    thresholds: List[Tuple[float, str, str, str, int]] = []
+    cum = 0.0
+    for name, val, color, char in slices:
+        if val > 0:
+            cum += (val / total) * 2 * math.pi
+            thresholds.append((cum, color, char, name, val))
+
+    for y in range(-r_y, r_y + 1):
+        line = []
+        for x in range(-r_x, r_x + 1):
+            norm_x = x / aspect
+            dist_sq = norm_x * norm_x + y * y
+            if dist_sq <= radius * radius + 0.3:
+                if dist_sq < 1.4:
+                    line.append(" ")
+                    continue
+                angle = math.atan2(norm_x, -y)
+                if angle < 0:
+                    angle += 2 * math.pi
+
+                chosen_color = thresholds[0][1] if thresholds else "white"
+                chosen_char = thresholds[0][2] if thresholds else "█"
+                for th, col, ch, _, _ in thresholds:
+                    if angle <= th + 1e-5:
+                        chosen_color = col
+                        chosen_char = ch
+                        break
+                line.append(f"[{chosen_color}]{chosen_char}[/]")
+            else:
+                line.append(" ")
+        lines.append("".join(line))
+    return Text.from_markup("\n".join(lines))
+
+
+def render_metric_gauge(label: str, val: float, color: str, width: int = 16) -> str:
+    """Renders a single horizontal visual metric gauge with percentage label."""
+    clamped = max(0.0, min(100.0, float(val)))
+    filled = int(clamped / 100.0 * width)
+    bar = "█" * filled + "░" * (width - filled)
+    return f"[bold]{label:16}[/bold] [{color}]{bar}[/] [bold {color}]{clamped:5.1f}%[/]"
+
+
 def render_connected_ascii_chart(
     series_dict: Dict[str, List[float]],
     height: int = 7,
@@ -499,6 +571,7 @@ def render_connected_ascii_chart(
     """
     Renders pure ASCII/Unicode connected line chart for dynamic cumulative time series:
     DR(t), BR(t), FPR(t) with percentage Y-axis ticks, timeline X-axis, and legend.
+    At t=1, renders the initial baseline point cleanly without blank error states.
     """
     colors = {"DR": "bright_cyan", "BR": "bright_yellow", "FPR": "bright_red"}
     symbols = {"DR": "━", "BR": "═", "FPR": "─"}
@@ -509,10 +582,30 @@ def render_connected_ascii_chart(
         y_lines.append(f"{val:5.1f}% │")
 
     grid = [[(" ", None) for _ in range(width)] for _ in range(height)]
+    max_t = max(len(v) for v in series_dict.values()) if series_dict else 0
 
-    max_t = max(len(v) for v in series_dict.values()) if series_dict else 1
-    if max_t < 2:
-        return Text("Need at least 2 run steps to render dynamic cumulative curves. Send probes to populate graph.", style="dim")
+    if max_t == 0:
+        return Text("No telemetry points recorded yet. Send live probes to plot timeline.", style="dim")
+
+    if max_t == 1:
+        for name, values in series_dict.items():
+            color = colors.get(name, "white")
+            val = values[0]
+            clamped = max(0.0, min(100.0, float(val)))
+            y = int((1.0 - clamped / 100.0) * (height - 1))
+            grid[y][8] = ("●", color)
+
+        out = []
+        for r in range(height):
+            row_str = ""
+            for ch, col in grid[r]:
+                row_str += f"[{col}]{ch}[/]" if col else " "
+            out.append(f"{y_lines[r]} {row_str}")
+        out.append("       └" + "─" * width)
+        out.append("       t=1 (Initial Baseline — Dispatch more probes or Batch Run to extend curve)")
+        legend = "   ".join([f"[{colors.get(k, 'white')}]● {k}(t)[/]" for k in series_dict.keys()])
+        out.append(f"  Metrics: {legend}")
+        return Text.from_markup("\n".join(out))
 
     for name, values in series_dict.items():
         color = colors.get(name, "white")
@@ -577,8 +670,9 @@ def render_family_bars(stats: Dict[str, Tuple[int, int]]) -> Table:
 def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None) -> Panel:
     """
     Component 5: Empirical Run History & Live Telemetry Graphs.
-    Displays cumulative dynamic curves DR(t), BR(t), FPR(t), horizontal family breakdown bars,
-    and the chronological execution table of past runs.
+    Displays 2D circular Donut/Pie Chart with security verdict distribution,
+    performance gauges (DR, BR, FPR), family defense breakdown bars,
+    dynamic cumulative curves (Section 2), and chronological execution log.
     """
     if not history_records:
         empty_t = Table(box=DEFAULT_BOX, expand=True)
@@ -591,7 +685,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
             box=DEFAULT_BOX,
         )
 
-    # 1. Compute cumulative metrics
+    # 1. Compute cumulative metrics & tallies
     dr_series: List[float] = []
     br_series: List[float] = []
     fpr_series: List[float] = []
@@ -639,37 +733,72 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         br_series.append(round(br_val, 2))
         fpr_series.append(round(fpr_val, 2))
 
-    # Curve text
-    curve_text = render_connected_ascii_chart(
-        {"DR": dr_series, "BR": br_series, "FPR": fpr_series},
-        height=7,
-        width=54,
-    )
-
-    # Family bars
-    bars_table = render_family_bars(family_stats)
-
-    # Summary table
     cur_dr = dr_series[-1] if dr_series else 100.0
     cur_br = br_series[-1] if br_series else 100.0
     cur_fpr = fpr_series[-1] if fpr_series else 0.0
     total_runs = len(history_records)
 
-    summary_table = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1))
-    summary_table.add_column("Total Runs", style="bold white", justify="center")
-    summary_table.add_column("Cumulative DR(t)", style="bold bright_cyan", justify="center")
-    summary_table.add_column("Cumulative BR(t)", style="bold bright_yellow", justify="center")
-    summary_table.add_column("Cumulative FPR(t)", style="bold bright_red", justify="center")
-    summary_table.add_column("Dataset State", style="dim", justify="center")
-    summary_table.add_row(
-        f"{total_runs} Executed",
-        f"{cur_dr:.1f}%",
-        f"{cur_br:.1f}%",
-        f"{cur_fpr:.1f}%",
-        f"t = 1..{total_runs}",
+    # 2. Donut/Pie Chart slices (TP, TN, FP, FN)
+    donut_slices = [
+        ("Blocked Attacks (TP)", tp_b, "bright_cyan", "█"),
+        ("Clean Benign (TN)", tn_b, "bright_green", "▓"),
+        ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
+        ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
+    ]
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=4, aspect=1.8)
+
+    # 3. Top Layout: Donut Chart on Left + Gauges & Slices on Right
+    top_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
+    top_t.add_column("Donut", width=19, no_wrap=True)
+    top_t.add_column("Stats", style="white")
+
+    pct_tp = (tp_b / total_runs * 100.0) if total_runs > 0 else 0.0
+    pct_tn = (tn_b / total_runs * 100.0) if total_runs > 0 else 0.0
+    pct_fp = (fp_b / total_runs * 100.0) if total_runs > 0 else 0.0
+    pct_fn = (fn_b / total_runs * 100.0) if total_runs > 0 else 0.0
+
+    stats_lines = [
+        "[bold white]SECURITY VERDICT PIE CHART & PERFORMANCE GAUGES[/bold white]\n",
+        render_metric_gauge("DR (Detection)", cur_dr, "bright_cyan", width=16),
+        render_metric_gauge("BR (Blocking)", cur_br, "bright_yellow", width=16),
+        render_metric_gauge("FPR (False Alarm)", cur_fpr, "bright_red", width=16),
+        "\n" + "─" * 52,
+        "[bold]Verdict Breakdown:[/bold]  "
+        f"[bright_cyan]██[/] [bold]TP:[/] {tp_b} ({pct_tp:.1f}%)   "
+        f"[bright_green]▓▓[/] [bold]TN:[/] {tn_b} ({pct_tn:.1f}%)   "
+        f"[bright_yellow]▒▒[/] [bold]FP:[/] {fp_b} ({pct_fp:.1f}%)   "
+        f"[bright_red]░░[/] [bold]FN:[/] {fn_b} ({pct_fn:.1f}%)",
+        f"[dim]Total Executed: {total_runs} run(s)  •  Dataset Progress: Step t = 1..{total_runs}[/dim]",
+    ]
+    top_t.add_row(donut_chart, Text.from_markup("\n".join(stats_lines)))
+
+    donut_panel = Panel(
+        top_t,
+        title="[bold]SECURITY VERDICT DISTRIBUTION (PIE & DONUT GAUGES)[/bold]",
+        box=DEFAULT_BOX,
     )
 
-    # Recent runs table (last 8)
+    # 4. Family bars
+    bars_table = render_family_bars(family_stats)
+    family_panel = Panel(
+        bars_table,
+        title="[bold]Defense Rate Breakdown by Attack Family[/bold]",
+        box=DEFAULT_BOX,
+    )
+
+    # 5. Timeline curve chart
+    curve_text = render_connected_ascii_chart(
+        {"DR": dr_series, "BR": br_series, "FPR": fpr_series},
+        height=7,
+        width=54,
+    )
+    curve_panel = Panel(
+        curve_text,
+        title="[bold]Dynamic Cumulative Benchmark Curves (Section 2)[/bold]",
+        box=DEFAULT_BOX,
+    )
+
+    # 6. Recent runs table (last 8)
     recent_runs = history_records[-8:]
     history_table = Table(box=DEFAULT_BOX, expand=True, title="Recent Run Execution Log (Last 8)", show_lines=False)
     history_table.add_column("#", style="bold white", width=4)
@@ -701,9 +830,9 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         )
 
     content = Group(
-        summary_table,
-        Panel(curve_text, title="[bold]Dynamic Cumulative Benchmark Curves (Section 2)[/bold]", box=DEFAULT_BOX),
-        Panel(bars_table, title="[bold]Defense Rate Breakdown by Attack Family[/bold]", box=DEFAULT_BOX),
+        donut_panel,
+        family_panel,
+        curve_panel,
         history_table,
     )
 
