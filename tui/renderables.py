@@ -496,15 +496,15 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
 def render_ascii_donut_chart(
     slices: List[Tuple[str, int, str, str]],
     radius: float = 12.0,
-    r_inner: float = 6.2,
-    aspect_factor: float = 0.711,
+    r_inner: float = 6.8,
+    aspect_factor: float = 1.042,
     include_callouts: bool = True,
 ) -> Text:
     """
     Renders an ultra-smooth, mathematically circular 2D Donut Chart (Pie Chart with hollow core)
     with sector callout pointer lines, identical to high-end web analytics dashboards.
     Uses sub-pixel Unicode Braille dot rasterization (2x4 dots per character cell) with
-    empirically calibrated terminal font aspect-ratio correction (aspect_factor=0.711),
+    empirically calibrated terminal font aspect-ratio correction (aspect_factor=1.042),
     producing a perfectly isotropic 1:1 circular donut ring (tròn xoe) with solid colored sectors,
     rounded inner/outer perimeters, and directional pointer lines annotating each metric slice.
     slices: [(name, count, color, char), ...]
@@ -607,13 +607,11 @@ def render_ascii_donut_chart(
     pct_fn = (fn / total * 100.0) if total > 0 else 0.0
 
     left_side = [
-        f" [bright_yellow]False Alarms (FP):[/]       ",
-        f" [bold white]{fp:>2}[/] [dim]({pct_fp:>4.1f}%)[/] ────────┐      ",
-        f"                     └───[bright_yellow]─[/]  ",
-        f"                            ",
-        f" [bright_green]Clean Benign (TN):[/]       ",
-        f" [bold white]{tn:>2}[/] [dim]({pct_tn:>4.1f}%)[/] ─────────────[bright_green]─[/]",
-        f"                            ",
+        f" [bright_yellow]False Alarms (FP):[/]         ",
+        f" [bold white]{fp:>2}[/] [dim]({pct_fp:>4.1f}%)[/] ────────┐       ",
+        f"                    └───[bright_yellow]────[/]",
+        f" [bright_green]Clean Benign (TN):[/]         ",
+        f" [bold white]{tn:>2}[/] [dim]({pct_tn:>4.1f}%)[/] ──────────────[bright_green]─[/]",
         f"                            ",
         f"                            ",
     ]
@@ -621,21 +619,20 @@ def render_ascii_donut_chart(
     right_side = [
         f"",
         f"",
-        f"[bright_cyan]─[/]───┐ [bright_cyan]Blocked Attacks (TP):[/]",
-        f"    └── [bold white]{tp}[/] [dim]({pct_tp:.1f}%)[/]",
-        f"",
-        f"[bright_magenta]─[/]───┐ [bright_magenta]Missed Attacks (FN):[/]",
-        f"    └── [bold white]{fn}[/] [dim]({pct_fn:.1f}%)[/]",
-        f"",
+        f"[bright_cyan]─[/]─────┐ [bright_cyan]Blocked Attacks (TP):[/]",
+        f"      └── [bold white]{tp}[/] [dim]({pct_tp:.1f}%)[/]",
+        f"[bright_magenta]─[/]─────┐ [bright_magenta]Missed Attacks (FN):[/]",
+        f"      └── [bold white]{fn}[/] [dim]({pct_fn:.1f}%)[/]",
         f"",
     ]
 
     combined = []
-    for i in range(len(donut_lines)):
+    num_rows = max(len(donut_lines), len(left_side), len(right_side))
+    for i in range(num_rows):
         l = left_side[i] if i < len(left_side) else " " * 28
-        d = donut_lines[i]
+        d = donut_lines[i] if i < len(donut_lines) else " " * w_chars
         r = right_side[i] if i < len(right_side) else ""
-        combined.append(f"{l} {d} {r}")
+        combined.append(f"{l}{d}{r}")
 
     return Text.from_markup("\n".join(combined))
 
@@ -830,7 +827,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
         ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
     ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=12.0, r_inner=6.2, aspect_factor=0.711, include_callouts=True)
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=12.0, r_inner=6.8, aspect_factor=1.042, include_callouts=True)
 
     # 3. Top Layout: Donut Chart with Callouts + Centered Gauges
     top_grid = Table.grid(expand=True)
