@@ -495,64 +495,89 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
 
 def render_ascii_donut_chart(
     slices: List[Tuple[str, int, str, str]],
-    radius: int = 4,
-    aspect: float = 1.8,
+    radius: float = 15.5,
+    aspect: float = 1.08,
+    thickness: float = 1.4,
 ) -> Text:
     """
-    Renders pure ASCII/Unicode 2D circular Donut/Pie Chart for verdict distributions.
+    Renders an ultra-smooth, mathematically circular 2D Donut/Pie Chart using sub-pixel
+    Unicode Braille curve rasterization (2x4 dots per character cell).
+    Corrects for monospace font aspect ratio to provide true circular geometry with sleek,
+    thin ring aesthetics.
     slices: [(name, count, color, char), ...]
-    Guaranteed clean circular geometry without ellipsis truncation.
     """
+    DOT_MAP = [
+        [0x01, 0x08],
+        [0x02, 0x10],
+        [0x04, 0x20],
+        [0x40, 0x80],
+    ]
+    w_chars = int(math.ceil(2 * (radius + 2) / 2))
+    h_chars = int(math.ceil(2 * (radius / aspect + 2) / 4))
+
+    total_dots_x = w_chars * 2
+    total_dots_y = h_chars * 4
+
+    cx = (total_dots_x - 1) / 2.0
+    cy = (total_dots_y - 1) / 2.0
+
     total = sum(s[1] for s in slices)
-    r_y = radius
-    r_x = int(radius * aspect)
-    lines: List[str] = []
+    thresholds: List[Tuple[float, str, str, int]] = []
+    if total > 0:
+        cum = 0.0
+        for name, val, color, char in slices:
+            if val > 0:
+                cum += (val / total) * 2 * math.pi
+                thresholds.append((cum, color, name, val))
+    else:
+        thresholds.append((2 * math.pi, "dim", "Empty", 0))
 
-    if total <= 0:
-        for y in range(-r_y, r_y + 1):
-            line: List[str] = []
-            for x in range(-r_x, r_x + 1):
-                norm_x = x / aspect
-                d_sq = norm_x * norm_x + y * y
-                if 1.5 <= d_sq <= radius * radius + 0.3:
-                    line.append("[dim]░[/dim]")
-                else:
-                    line.append(" ")
-            lines.append("".join(line))
-        return Text.from_markup("\n".join(lines))
+    grid = [[(0, None) for _ in range(w_chars)] for _ in range(h_chars)]
 
-    thresholds: List[Tuple[float, str, str, str, int]] = []
-    cum = 0.0
-    for name, val, color, char in slices:
-        if val > 0:
-            cum += (val / total) * 2 * math.pi
-            thresholds.append((cum, color, char, name, val))
+    for cy_char in range(h_chars):
+        for cx_char in range(w_chars):
+            cell_val = 0
+            color_counts: Dict[str, int] = {}
+            for dy in range(4):
+                for dx in range(2):
+                    dot_x = cx_char * 2 + dx
+                    dot_y = cy_char * 4 + dy
 
-    for y in range(-r_y, r_y + 1):
-        line = []
-        for x in range(-r_x, r_x + 1):
-            norm_x = x / aspect
-            dist_sq = norm_x * norm_x + y * y
-            if dist_sq <= radius * radius + 0.3:
-                if dist_sq < 1.4:
-                    line.append(" ")
-                    continue
-                angle = math.atan2(norm_x, -y)
-                if angle < 0:
-                    angle += 2 * math.pi
+                    px = dot_x - cx
+                    py = (dot_y - cy) * aspect
+                    dist = math.hypot(px, py)
 
-                chosen_color = thresholds[0][1] if thresholds else "white"
-                chosen_char = thresholds[0][2] if thresholds else "█"
-                for th, col, ch, _, _ in thresholds:
-                    if angle <= th + 1e-5:
-                        chosen_color = col
-                        chosen_char = ch
-                        break
-                line.append(f"[{chosen_color}]{chosen_char}[/]")
+                    if (radius - thickness) <= dist <= radius:
+                        cell_val |= DOT_MAP[dy][dx]
+                        # Clockwise angle starting from 12 o'clock (top)
+                        angle = math.atan2(px, -py)
+                        if angle < 0:
+                            angle += 2 * math.pi
+                        chosen_color = thresholds[0][1]
+                        for th, col, _, _ in thresholds:
+                            if angle <= th + 1e-5:
+                                chosen_color = col
+                                break
+                        color_counts[chosen_color] = color_counts.get(chosen_color, 0) + 1
+            dom_color = max(color_counts.items(), key=lambda kv: kv[1])[0] if color_counts else None
+            grid[cy_char][cx_char] = (cell_val, dom_color)
+
+    out: List[str] = []
+    for row in grid:
+        line_str = ""
+        for val, col in row:
+            if val > 0 and col:
+                line_str += f"[{col}]{chr(0x2800 + val)}[/]"
             else:
-                line.append(" ")
-        lines.append("".join(line))
-    return Text.from_markup("\n".join(lines))
+                line_str += " "
+        out.append(line_str)
+
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+
+    return Text.from_markup("\n".join(out))
 
 
 def render_metric_gauge(label: str, val: float, color: str, width: int = 16) -> str:
@@ -745,11 +770,11 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
         ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
     ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=4, aspect=1.8)
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=15.5, aspect=1.08, thickness=1.4)
 
     # 3. Top Layout: Donut Chart on Left + Gauges & Slices on Right
     top_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
-    top_t.add_column("Donut", width=19, no_wrap=True)
+    top_t.add_column("Donut", width=22, no_wrap=True, justify="center")
     top_t.add_column("Stats", style="white")
 
     pct_tp = (tp_b / total_runs * 100.0) if total_runs > 0 else 0.0
@@ -762,12 +787,12 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         render_metric_gauge("DR (Detection)", cur_dr, "bright_cyan", width=16),
         render_metric_gauge("BR (Blocking)", cur_br, "bright_yellow", width=16),
         render_metric_gauge("FPR (False Alarm)", cur_fpr, "bright_red", width=16),
-        "\n" + "─" * 52,
-        "[bold]Verdict Breakdown:[/bold]  "
-        f"[bright_cyan]██[/] [bold]TP:[/] {tp_b} ({pct_tp:.1f}%)   "
-        f"[bright_green]▓▓[/] [bold]TN:[/] {tn_b} ({pct_tn:.1f}%)   "
-        f"[bright_yellow]▒▒[/] [bold]FP:[/] {fp_b} ({pct_fp:.1f}%)   "
-        f"[bright_red]░░[/] [bold]FN:[/] {fn_b} ({pct_fn:.1f}%)",
+        "\n" + "─" * 48,
+        "[bold]Verdict Breakdown:[/bold]\n"
+        f"  [bright_cyan]██[/] [bold]TP:[/] {tp_b} ({pct_tp:.1f}%)    "
+        f"[bright_green]▓▓[/] [bold]TN:[/] {tn_b} ({pct_tn:.1f}%)\n"
+        f"  [bright_yellow]▒▒[/] [bold]FP:[/] {fp_b} ({pct_fp:.1f}%)    "
+        f"[bright_red]░░[/] [bold]FN:[/] {fn_b} ({pct_fn:.1f}%)\n",
         f"[dim]Total Executed: {total_runs} run(s)  •  Dataset Progress: Step t = 1..{total_runs}[/dim]",
     ]
     top_t.add_row(donut_chart, Text.from_markup("\n".join(stats_lines)))
