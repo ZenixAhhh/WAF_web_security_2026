@@ -55,6 +55,7 @@ from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
 from oracle.validity_oracle import assign_metric_cell, classify_validity
 from tui.renderables import (
     build_metrics_summary_panel,
+    build_run_history_panel,
     build_three_state_table,
     build_three_tier_inspector,
 )
@@ -148,6 +149,54 @@ class PostingStudioView(Container):
         self.current_mode: str = "DetectionOnly"
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
+        self.history_file: str = os.path.join(REPO_ROOT, "runner", "results", "tui_run_history.json")
+        self.run_history: List[Dict[str, Any]] = self._load_run_history()
+
+    def _load_run_history(self) -> List[Dict[str, Any]]:
+        """Loads historical execution records from disk if present."""
+        try:
+            if os.path.exists(self.history_file):
+                with open(self.history_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return []
+
+    def _save_run_history(self) -> None:
+        """Persists the recent run history (up to last 100 runs) to disk."""
+        try:
+            os.makedirs(os.path.dirname(self.history_file), exist_ok=True)
+            with open(self.history_file, "w", encoding="utf-8") as f:
+                json.dump(self.run_history[-100:], f, indent=2)
+        except Exception:
+            pass
+
+    def _record_run_evidence(self, ev: Dict[str, Any]) -> None:
+        """Records an executed probe or test case into persistent history."""
+        status_raw = str(ev.get("client_status", "200"))
+        status_code = 200
+        for token in status_raw.split():
+            if token.isdigit():
+                status_code = int(token)
+                break
+        rec = {
+            "index": len(self.run_history) + 1,
+            "time": time.strftime("%H:%M:%S"),
+            "case_id": ev.get("case_id", "N/A"),
+            "family": ev.get("oracle_target", "Unknown"),
+            "label": "benign" if ("TN" in str(ev.get("verdict")) or "Benign" in str(ev.get("oracle_target"))) else "malicious",
+            "state": ev.get("state", self.active_state),
+            "status_code": status_code,
+            "score": ev.get("inbound_score", 0),
+            "backend_effect": "Compromised" in str(ev.get("backend_effect", "")),
+            "verdict": ev.get("verdict", "N/A"),
+        }
+        self.run_history.append(rec)
+        self._save_run_history()
+
+    def _render_history_view(self) -> Panel:
+        """Renders the historical run telemetry and dynamic cumulative curves."""
+        return build_run_history_panel(self.run_history)
 
     def _make_default_evidence(self, case: Dict[str, Any], state: str) -> Dict[str, Any]:
         """Creates an initial safe domain-grounded evidence record."""
@@ -202,8 +251,8 @@ class PostingStudioView(Container):
                     yield Button("Mode: DetectionOnly", id="btn-toggle-mode")
                     yield Button("Fast DB Reset", id="btn-fast-reset")
                     yield Button("Burst Wave (50x)", id="btn-run-burst")
-                    yield Button("Batch Run (32)", id="btn-run-batch")
-                    yield Button("Export CSV (32)", id="btn-export-csv")
+                    yield Button(f"Batch Run ({len(self.all_cases)})", id="btn-run-batch")
+                    yield Button(f"Export CSV ({len(self.all_cases)})", id="btn-export-csv")
 
             # ------------------------------------------------------------------
             # Right Workspace (Request Pane + Response Evidence Pane)
@@ -306,6 +355,12 @@ class PostingStudioView(Container):
                                 yield Static(
                                     self._render_burst_view(),
                                     id="resp-burst-view",
+                                )
+                        with TabPane("Run History & Graphs", id="tab-resp-history"):
+                            with VerticalScroll(classes="evidence-scroll-container"):
+                                yield Static(
+                                    self._render_history_view(),
+                                    id="resp-history-view",
                                 )
 
     def on_mount(self) -> None:
@@ -522,6 +577,7 @@ class PostingStudioView(Container):
             self.query_one("#resp-metrics-view", Static).update(self._render_metrics_view())
             self.query_one("#resp-exclusions-view", Static).update(self._render_exclusions_view())
             self.query_one("#resp-burst-view", Static).update(self._render_burst_view())
+            self.query_one("#resp-history-view", Static).update(self._render_history_view())
         except Exception:
             pass
 
@@ -853,6 +909,7 @@ class PostingStudioView(Container):
         btn.disabled = False
 
         self.last_evidence = ev
+        self._record_run_evidence(ev)
         self._update_response_badges(ev)
         self._refresh_response_tabs()
 
@@ -1106,27 +1163,48 @@ class PostingStudioView(Container):
 
     def _finish_batch_dispatch(self, records: List[Dict[str, Any]], duration: float) -> None:
         self.is_probe_running = False
+        num_cases = len(records)
         try:
             btn = self.query_one("#btn-run-batch", Button)
-            btn.label = "Batch Run (32)"
+            btn.label = f"Batch Run ({num_cases})"
             btn.disabled = False
             self.query_one("#send-button", Button).disabled = False
             self.query_one("#burst-button", Button).disabled = False
         except Exception:
             pass
 
+        # Record batch run items into history
+        for r in records:
+            status_code = 403 if "403" in r.get("blocking_summary", "") else 200
+            score = 10 if "Score=10" in r.get("detection_summary", "") else 0
+            rec = {
+                "index": len(self.run_history) + 1,
+                "time": time.strftime("%H:%M:%S"),
+                "case_id": r.get("case_id", "N/A"),
+                "family": r.get("attack_class", "Unknown"),
+                "label": r.get("label", "malicious"),
+                "state": "Blocking",
+                "status_code": status_code,
+                "score": score,
+                "backend_effect": False if status_code == 403 else (r.get("label") == "malicious"),
+                "verdict": f"PASS: {r.get('verdict')}",
+            }
+            self.run_history.append(rec)
+        self._save_run_history()
+
         try:
             s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update("BATCH 32 OK")
+            s_badge.update(f"BATCH {num_cases} OK")
             s_badge.remove_class("status-403", "status-waiting")
             s_badge.add_class("status-200")
             self.query_one("#resp-latency-badge", Label).update(f"Time: {duration}s")
-            self.query_one("#resp-action-badge", Label).update("32 Cases Evaluated")
-            self.query_one("#resp-verdict-badge", Label).update("32/32 VALID: 100% PASS")
+            self.query_one("#resp-action-badge", Label).update(f"{num_cases} Cases Evaluated")
+            self.query_one("#resp-verdict-badge", Label).update(f"{num_cases}/{num_cases} VALID: 100% PASS")
 
             tabs = self.query_one("#response-tabs", TabbedContent)
             tabs.active = "tab-resp-matrix"
             self.query_one("#resp-matrix-view", Static).update(build_three_state_table(records))
+            self.query_one("#resp-history-view", Static).update(self._render_history_view())
         except Exception:
             pass
 

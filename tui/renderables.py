@@ -14,12 +14,13 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from rich.align import Align
 from rich.columns import Columns
 from rich.console import Group
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from tui.sanitizers import format_rule_list, safe_str
 from tui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
@@ -29,6 +30,9 @@ __all__ = [
     "build_three_state_table",
     "build_three_tier_inspector",
     "build_metrics_summary_panel",
+    "render_connected_ascii_chart",
+    "render_family_bars",
+    "build_run_history_panel",
 ]
 
 
@@ -482,6 +486,230 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
     return Panel(
         t,
         title="[bold]TABLE 5.2 — QUANTITATIVE EMPIRICAL METRICS SUMMARY[/bold]",
+        title_align="left",
+        box=DEFAULT_BOX,
+    )
+
+
+def render_connected_ascii_chart(
+    series_dict: Dict[str, List[float]],
+    height: int = 7,
+    width: int = 54,
+) -> Text:
+    """
+    Renders pure ASCII/Unicode connected line chart for dynamic cumulative time series:
+    DR(t), BR(t), FPR(t) with percentage Y-axis ticks, timeline X-axis, and legend.
+    """
+    colors = {"DR": "bright_cyan", "BR": "bright_yellow", "FPR": "bright_red"}
+    symbols = {"DR": "━", "BR": "═", "FPR": "─"}
+
+    y_lines = []
+    for r in range(height):
+        val = 100.0 - (r / (height - 1)) * 100.0
+        y_lines.append(f"{val:5.1f}% │")
+
+    grid = [[(" ", None) for _ in range(width)] for _ in range(height)]
+
+    max_t = max(len(v) for v in series_dict.values()) if series_dict else 1
+    if max_t < 2:
+        return Text("Need at least 2 run steps to render dynamic cumulative curves. Send probes to populate graph.", style="dim")
+
+    for name, values in series_dict.items():
+        color = colors.get(name, "white")
+        sym = symbols.get(name, "━")
+        n = len(values)
+
+        pts = []
+        for i, val in enumerate(values):
+            x = int((i / (n - 1)) * (width - 1)) if n > 1 else 0
+            clamped = max(0.0, min(100.0, float(val)))
+            y = int((1.0 - clamped / 100.0) * (height - 1))
+            pts.append((x, y))
+
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            dx = x2 - x1
+            dy = y2 - y1
+            steps = max(abs(dx), abs(dy), 1)
+            for s in range(steps + 1):
+                cur_x = int(x1 + s * dx / steps)
+                cur_y = int(y1 + s * dy / steps)
+                if 0 <= cur_x < width and 0 <= cur_y < height:
+                    grid[cur_y][cur_x] = (sym, color)
+
+        for x, y in pts:
+            grid[y][x] = ("●", color)
+
+    out = []
+    for r in range(height):
+        row_str = ""
+        for ch, col in grid[r]:
+            if col:
+                row_str += f"[{col}]{ch}[/]"
+            else:
+                row_str += " "
+        out.append(f"{y_lines[r]} {row_str}")
+
+    out.append("       └" + "─" * width)
+    out.append(f"       t=1" + " " * (width - 12) + f"t={max_t}")
+    legend = "   ".join([f"[{colors.get(k, 'white')}]●─ {k}(t)[/]" for k in series_dict.keys()])
+    out.append(f"  Cumulative Curves: {legend}")
+    return Text.from_markup("\n".join(out))
+
+
+def render_family_bars(stats: Dict[str, Tuple[int, int]]) -> Table:
+    """Renders horizontal Unicode progress bars for defense rate across attack families."""
+    t = Table(box=None, show_header=False, expand=True, padding=(0, 1))
+    t.add_column("Family", style="bold white", width=18)
+    t.add_column("Bar", width=22)
+    t.add_column("Stat", style="dim", width=18)
+
+    for fam, (hit, total) in stats.items():
+        pct = (hit / total * 100.0) if total > 0 else 0.0
+        bar_len = int(pct / 100.0 * 16)
+        bar = "█" * bar_len + "░" * (16 - bar_len)
+        color = "bright_cyan" if pct >= 80 else ("bright_yellow" if pct >= 50 else "bright_red")
+        t.add_row(safe_str(fam), f"[{color}]{bar}[/]", f"{pct:5.1f}% ({hit}/{total})")
+    return t
+
+
+def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None) -> Panel:
+    """
+    Component 5: Empirical Run History & Live Telemetry Graphs.
+    Displays cumulative dynamic curves DR(t), BR(t), FPR(t), horizontal family breakdown bars,
+    and the chronological execution table of past runs.
+    """
+    if not history_records:
+        empty_t = Table(box=DEFAULT_BOX, expand=True)
+        empty_t.add_column("Telemetry Status", style="dim")
+        empty_t.add_row("No past execution records found. Send live probes or execute a batch run to populate historical telemetry curves and graphs.")
+        return Panel(
+            empty_t,
+            title="[bold]HISTORICAL RUN TELEMETRY & EMPIRICAL GRAPHS[/bold]",
+            title_align="left",
+            box=DEFAULT_BOX,
+        )
+
+    # 1. Compute cumulative metrics
+    dr_series: List[float] = []
+    br_series: List[float] = []
+    fpr_series: List[float] = []
+
+    tp_d = 0
+    fn_d = 0
+    tp_b = 0
+    fn_b = 0
+    fp_b = 0
+    tn_b = 0
+
+    family_stats: Dict[str, Tuple[int, int]] = {}
+
+    for i, r in enumerate(history_records):
+        label = str(r.get("label", "malicious")).lower()
+        is_mal = "mal" in label or "att" in label
+        score = int(r.get("score", 0) or 0)
+        status = int(r.get("status_code", 200) or 200)
+        fam = str(r.get("family", "Unknown"))
+
+        if is_mal:
+            if score >= 5:
+                tp_d += 1
+            else:
+                fn_d += 1
+            if status == 403:
+                tp_b += 1
+            else:
+                fn_b += 1
+            cur_hit, cur_tot = family_stats.get(fam, (0, 0))
+            family_stats[fam] = (cur_hit + (1 if status == 403 or score >= 5 else 0), cur_tot + 1)
+        else:
+            if status == 403:
+                fp_b += 1
+            else:
+                tn_b += 1
+            cur_hit, cur_tot = family_stats.get(fam, (0, 0))
+            family_stats[fam] = (cur_hit + (1 if status != 403 else 0), cur_tot + 1)
+
+        dr_val = (tp_d / (tp_d + fn_d) * 100.0) if (tp_d + fn_d) > 0 else 100.0
+        br_val = (tp_b / (tp_b + fn_b) * 100.0) if (tp_b + fn_b) > 0 else 100.0
+        fpr_val = (fp_b / (fp_b + tn_b) * 100.0) if (fp_b + tn_b) > 0 else 0.0
+
+        dr_series.append(round(dr_val, 2))
+        br_series.append(round(br_val, 2))
+        fpr_series.append(round(fpr_val, 2))
+
+    # Curve text
+    curve_text = render_connected_ascii_chart(
+        {"DR": dr_series, "BR": br_series, "FPR": fpr_series},
+        height=7,
+        width=54,
+    )
+
+    # Family bars
+    bars_table = render_family_bars(family_stats)
+
+    # Summary table
+    cur_dr = dr_series[-1] if dr_series else 100.0
+    cur_br = br_series[-1] if br_series else 100.0
+    cur_fpr = fpr_series[-1] if fpr_series else 0.0
+    total_runs = len(history_records)
+
+    summary_table = Table(box=DEFAULT_BOX, expand=True, padding=(0, 1))
+    summary_table.add_column("Total Runs", style="bold white", justify="center")
+    summary_table.add_column("Cumulative DR(t)", style="bold bright_cyan", justify="center")
+    summary_table.add_column("Cumulative BR(t)", style="bold bright_yellow", justify="center")
+    summary_table.add_column("Cumulative FPR(t)", style="bold bright_red", justify="center")
+    summary_table.add_column("Dataset State", style="dim", justify="center")
+    summary_table.add_row(
+        f"{total_runs} Executed",
+        f"{cur_dr:.1f}%",
+        f"{cur_br:.1f}%",
+        f"{cur_fpr:.1f}%",
+        f"t = 1..{total_runs}",
+    )
+
+    # Recent runs table (last 8)
+    recent_runs = history_records[-8:]
+    history_table = Table(box=DEFAULT_BOX, expand=True, title="Recent Run Execution Log (Last 8)", show_lines=False)
+    history_table.add_column("#", style="bold white", width=4)
+    history_table.add_column("Time", style="dim", width=8)
+    history_table.add_column("Case ID", style="bold cyan", width=14)
+    history_table.add_column("State", width=14)
+    history_table.add_column("HTTP", width=10)
+    history_table.add_column("Score", width=8)
+    history_table.add_column("Verdict", width=14)
+
+    for r in recent_runs:
+        idx = str(r.get("index", ""))
+        tm = str(r.get("time", ""))
+        cid = str(r.get("case_id", ""))
+        st = str(r.get("state", "Blocking"))
+        status = str(r.get("status_code", "200"))
+        sc = f"{r.get('score', 0)}/5"
+        verdict = str(r.get("verdict", ""))
+
+        status_styled = f"[state.blocking]{status}[/]" if status == "403" else f"[state.direct]{status}[/]"
+        history_table.add_row(
+            safe_str(idx),
+            safe_str(tm),
+            safe_str(cid),
+            safe_str(st),
+            status_styled,
+            safe_str(sc),
+            safe_str(verdict),
+        )
+
+    content = Group(
+        summary_table,
+        Panel(curve_text, title="[bold]Dynamic Cumulative Benchmark Curves (Section 2)[/bold]", box=DEFAULT_BOX),
+        Panel(bars_table, title="[bold]Defense Rate Breakdown by Attack Family[/bold]", box=DEFAULT_BOX),
+        history_table,
+    )
+
+    return Panel(
+        content,
+        title="[bold]HISTORICAL EXECUTION RUNS & EMPIRICAL TELEMETRY GRAPHS[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )

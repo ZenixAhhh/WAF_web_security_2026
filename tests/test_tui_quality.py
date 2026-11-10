@@ -28,6 +28,8 @@ from tui.renderables import (
     build_three_state_table,
     build_three_tier_inspector,
     build_metrics_summary_panel,
+    build_run_history_panel,
+    render_connected_ascii_chart,
 )
 from tui.theme import (
     BADGE_OK,
@@ -334,6 +336,31 @@ class TestMarkupEscapeVerification(unittest.TestCase):
         self.assertIn("1 / 2", output)
         self.assertIn("10 / 8 / 1 / 1", output)
         self.assertIn("Not Evaluated", output)
+
+    def test_run_history_panel_rendering(self):
+        """Verify build_run_history_panel renders curves, breakdown bars, and history log without markup error."""
+        # 1. Empty history check
+        empty_panel = build_run_history_panel([])
+        self.console.print(empty_panel)
+        out_empty = self.console.export_text()
+        self.assertIn("HISTORICAL RUN TELEMETRY", out_empty)
+
+        # 2. Populated history with sequential steps
+        mock_history = [
+            {"index": 1, "time": "22:10:01", "case_id": "SQLI-001", "family": "SQL Injection", "label": "malicious", "state": "Blocking", "status_code": 403, "score": 10, "backend_effect": False, "verdict": "PASS: TP_B"},
+            {"index": 2, "time": "22:10:04", "case_id": "SSRF-003", "family": "SSRF", "label": "malicious", "state": "Blocking", "status_code": 200, "score": 0, "backend_effect": True, "verdict": "FAIL: FN_B"},
+            {"index": 3, "time": "22:10:08", "case_id": "SQLI-001-B1", "family": "SQL Injection", "label": "benign", "state": "Blocking", "status_code": 200, "score": 0, "backend_effect": False, "verdict": "PASS: TN_B"},
+        ]
+        panel = build_run_history_panel(mock_history)
+        self.console.print(panel)
+        output = self.console.export_text()
+
+        self.assertIn("HISTORICAL EXECUTION RUNS & EMPIRICAL TELEMETRY GRAPHS", output)
+        self.assertIn("Cumulative Curves", output)
+        self.assertIn("SQL Injection", output)
+        self.assertIn("Recent Run Execution Log", output)
+        self.assertIn("SQLI-001", output)
+        self.assertIn("SSRF-003", output)
 
 
 class TestHeadlessExecutionVerification(unittest.TestCase):

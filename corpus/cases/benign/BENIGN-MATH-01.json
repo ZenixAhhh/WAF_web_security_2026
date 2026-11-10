@@ -1,0 +1,12 @@
+{
+  "case_id": "BENIGN-MATH-01",
+  "family": "XSS Reflected",
+  "label": "edge",
+  "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}
