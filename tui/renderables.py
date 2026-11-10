@@ -495,18 +495,18 @@ def build_metrics_summary_panel(metrics: Dict[str, Any]) -> Panel:
 
 def render_ascii_donut_chart(
     slices: List[Tuple[str, int, str, str]],
-    radius: float = 16.0,
-    r_inner: float = 8.5,
-    font_aspect: float = 2.05,
+    radius: float = 12.0,
+    r_inner: float = 6.2,
+    aspect_factor: float = 0.711,
     include_callouts: bool = True,
 ) -> Text:
     """
     Renders an ultra-smooth, mathematically circular 2D Donut Chart (Pie Chart with hollow core)
     with sector callout pointer lines, identical to high-end web analytics dashboards.
     Uses sub-pixel Unicode Braille dot rasterization (2x4 dots per character cell) with
-    isotropic terminal font aspect-ratio correction, producing a true 1:1 circular donut ring
-    with solid colored sectors, rounded inner/outer perimeters, and directional pointer lines
-    annotating each metric slice.
+    empirically calibrated terminal font aspect-ratio correction (aspect_factor=0.711),
+    producing a perfectly isotropic 1:1 circular donut ring (tròn xoe) with solid colored sectors,
+    rounded inner/outer perimeters, and directional pointer lines annotating each metric slice.
     slices: [(name, count, color, char), ...]
     """
     DOT_MAP = [
@@ -515,9 +515,8 @@ def render_ascii_donut_chart(
         [0x04, 0x20],
         [0x40, 0x80],
     ]
-    dot_aspect = font_aspect / 2.0
     w_chars = int(math.ceil(2 * (radius + 1.0) / 2))
-    h_chars = int(math.ceil(2 * (radius / dot_aspect + 1.0) / 4))
+    h_chars = int(math.ceil(2 * (radius / aspect_factor + 1.0) / 4))
 
     total_dots_x = w_chars * 2
     total_dots_y = h_chars * 4
@@ -566,7 +565,7 @@ def render_ascii_donut_chart(
                     dot_y = cy_char * 4 + dy
 
                     px = dot_x - cx
-                    py = (dot_y - cy) * dot_aspect
+                    py = (dot_y - cy) * aspect_factor
                     dist = math.hypot(px, py)
 
                     if r_inner <= dist <= radius:
@@ -831,7 +830,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
         ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
     ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=16.0, r_inner=8.5, include_callouts=True)
+    donut_chart = render_ascii_donut_chart(donut_slices, radius=12.0, r_inner=6.2, aspect_factor=0.711, include_callouts=True)
 
     # 3. Top Layout: Donut Chart with Callouts + Centered Gauges
     top_grid = Table.grid(expand=True)
