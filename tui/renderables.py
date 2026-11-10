@@ -122,11 +122,17 @@ def build_lab_header(
         f"[bold]Active Mode:[/bold] [{mode_styled}] | [bold]Transport:[/bold] {transport}",
     )
 
-    w1 = "█ █ █ █▀█ █▀▀ █▀▄ █▀▀ █▄ █ █▀▀ █ █"
-    w2 = "▀▄▀▄▀ █ █ █   █▄▀ ██▄ █ ▀█ █▄▄ █▀█"
-    c1 = "█▀▀ █▀█ █▄ █ █▀  █▀█ █   █▀▀"
-    c2 = "█▄▄ █▄█ █ ▀█  ▀█ █▄█ █▄▄ ██▄"
-    art = f"[bold bright_cyan]{w1}[/]   [bold bright_yellow]{c1}[/]\n[bold bright_cyan]{w2}[/]   [bold bright_yellow]{c2}[/]"
+    w1 = "╻ ╻ ┏━┓ ┏━╸ ┏┓  ┏━╸ ┏┓╻ ┏━╸ ╻ ╻"
+    w2 = "┃╻┃ ┣━┫ ┣╸  ┣┻┓ ┣╸  ┃┗┫ ┃   ┣━┫"
+    w3 = "┗┻┛ ╹ ╹ ╹   ┗━┛ ┗━╸ ╹ ╹ ┗━╸ ╹ ╹"
+    c1 = "┏━╸ ┏━┓ ┏┓╻ ┏━┓ ┏━┓ ╻   ┏━╸"
+    c2 = "┃   ┃ ┃ ┃┗┫ ┗━┓ ┃ ┃ ┃   ┣╸ "
+    c3 = "┗━╸ ┗━┛ ╹ ╹ ╺━┛ ┗━┛ ┗━╸ ┗━╸"
+    art = (
+        f"[bold bright_cyan]{w1}[/]   [bold bright_yellow]{c1}[/]\n"
+        f"[bold bright_cyan]{w2}[/]   [bold bright_yellow]{c2}[/]\n"
+        f"[bold bright_cyan]{w3}[/]   [bold bright_yellow]{c3}[/]"
+    )
 
     content = Group(
         Align.center(art),
