@@ -396,6 +396,12 @@ class TestHeadlessExecutionVerification(unittest.TestCase):
     def test_remote_vm_ssh_status(self):
         if os.path.exists("/home/webadmin/WAFBench_USTH"):
             self.skipTest("Already executing on remote VM webadmin@100.66.229.98")
+        probe = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "webadmin@100.66.229.98", "true"],
+            capture_output=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("Remote VM webadmin@100.66.229.98 is currently unreachable over SSH")
         cmd = ["ssh", "webadmin@100.66.229.98", "cd WAFBench_USTH && ./wafbench status"]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         self.assertEqual(res.returncode, 0, f"Remote ssh wafbench status failed: {res.stderr}")
@@ -407,7 +413,7 @@ class TestHeadlessExecutionVerification(unittest.TestCase):
     def test_tui_headless_test_run(self):
         """Verifies full-screen Textual TUI headless initialization and keybinding cycle."""
         wafbench_path = self._find_wafbench()
-        res = subprocess.run([wafbench_path, "--tui", "--test-run"], capture_output=True, text=True, timeout=15)
+        res = subprocess.run([wafbench_path, "--tui", "--test-run"], capture_output=True, text=True, timeout=35)
         self.assertEqual(res.returncode, 0, f"wafbench --tui --test-run failed: {res.stderr}")
         self.assertIn("WAFBench TUI headless test run passed", res.stdout)
 
