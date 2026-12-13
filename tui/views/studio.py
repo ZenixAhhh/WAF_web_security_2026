@@ -122,9 +122,11 @@ def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlati
         try:
             body_dict = json.loads(case.get("body") or "{}")
             submitted_user = body_dict.get("username", "")
+            submitted_password = body_dict.get("password", "")
         except Exception:
             submitted_user = ""
-        return check_sqli_backend_effect(submitted_user)
+            submitted_password = ""
+        return check_sqli_backend_effect(submitted_user, submitted_password)
     elif fam == "Reflected XSS":
         probe = xss_probe_for(case)
         return check_xss_reflection(client_res, probe)

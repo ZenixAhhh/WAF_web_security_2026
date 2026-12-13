@@ -14,9 +14,9 @@ router.post('/fetch', async (req, res) => {
 
   try {
     // VULNERABLE: Dispatches outbound HTTP GET request to user-supplied URL (SSRF - CWE-918)
-    // In Docker container environment, loopback requests to port 8080 target the internal mock container
+    // Normalize loopback and mock-internal host variants to configured mock service endpoint
     const mockBase = process.env.MOCK_SERVICE_URL || 'http://mock-internal:8080';
-    const dispatchUrl = url.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):8080/, mockBase);
+    const dispatchUrl = url.replace(/^http:\/\/(?:mock-internal|127\.0\.0\.1|localhost):8080/i, mockBase);
 
     const response = await axios.get(dispatchUrl, {
       timeout: 3000,

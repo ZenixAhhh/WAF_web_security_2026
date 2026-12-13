@@ -148,8 +148,16 @@ class RequestManager:
 # WAF mode control
 # ---------------------------------------------------------------------------
 
+def _run_local_reload() -> tuple:
+    reload_cmd = os.getenv("WAF_LOCAL_RELOAD_CMD")
+    if not reload_cmd:
+        return False, "WAF_LOCAL_RELOAD_CMD not set"
+    p = subprocess.run(shlex.split(reload_cmd), capture_output=True, text=True, timeout=10.0)
+    return p.returncode == 0, (p.stderr or p.stdout).strip()
+
+
 def set_waf_mode(engine: str) -> tuple:
-    """Sets SecRuleEngine (DetectionOnly | On) inside the gateway and reloads nginx."""
+    """Sets SecRuleEngine (DetectionOnly | On) locally (if WAF_LOCAL_MAIN_CONF set) or inside wb-gateway."""
     engine_map = {
         "detectiononly": "DetectionOnly",
         "blocking": "On",
@@ -157,6 +165,16 @@ def set_waf_mode(engine: str) -> tuple:
         "off": "Off",
     }
     normalized_engine = engine_map.get(str(engine).strip().lower(), engine)
+
+    local_main = os.getenv("WAF_LOCAL_MAIN_CONF")
+    if local_main and os.path.exists(local_main):
+        with open(local_main, "r", encoding="utf-8") as fp:
+            content = fp.read()
+        updated = re.sub(r"^SecRuleEngine\s+\S+", f"SecRuleEngine {normalized_engine}", content, flags=re.MULTILINE)
+        with open(local_main, "w", encoding="utf-8") as fp:
+            fp.write(updated)
+        ok, msg = _run_local_reload()
+        return ok, "" if ok else msg
 
     script = (
         f"for f in {' '.join(MODE_FILES)}; do "
@@ -212,18 +230,69 @@ def mode_canary(gateway_url: str, state: str) -> tuple:
 # WAF evidence
 # ---------------------------------------------------------------------------
 
+_LOCAL_AUDIT_CACHE: dict = {}
+_LOCAL_AUDIT_OFFSET: int = 0
+_LOCAL_AUDIT_INODE = None
+
+
+def _refresh_local_audit_cache(path: str) -> None:
+    global _LOCAL_AUDIT_CACHE, _LOCAL_AUDIT_OFFSET, _LOCAL_AUDIT_INODE
+    if not os.path.exists(path):
+        return
+    st = os.stat(path)
+    if _LOCAL_AUDIT_INODE != st.st_ino or st.st_size < _LOCAL_AUDIT_OFFSET:
+        _LOCAL_AUDIT_CACHE.clear()
+        _LOCAL_AUDIT_OFFSET = 0
+        _LOCAL_AUDIT_INODE = st.st_ino
+    with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        fp.seek(_LOCAL_AUDIT_OFFSET)
+        while True:
+            pos = fp.tell()
+            line = fp.readline()
+            if not line:
+                break
+            if not line.endswith("\n"):
+                fp.seek(pos)
+                break
+            _LOCAL_AUDIT_OFFSET = fp.tell()
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                tx = json.loads(s).get("transaction", {})
+                headers = {k.lower(): v for k, v in tx.get("request", {}).get("headers", {}).items()}
+                cid = headers.get("x-request-id")
+                if cid:
+                    _LOCAL_AUDIT_CACHE[cid] = s
+            except ValueError:
+                pass
+
+
 def _audit_file_exists() -> bool:
+    local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
+    if local_audit and os.path.exists(local_audit):
+        return True
     rc, _, _ = docker_exec(GATEWAY_CONTAINER, ["test", "-s", AUDIT_FILE])
     return rc == 0
 
 
 def resolve_audit_source() -> str:
+    local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
+    if local_audit and os.path.exists(local_audit):
+        return "local_file"
     if AUDIT_SOURCE in ("file", "stdout"):
         return AUDIT_SOURCE
     return "file" if _audit_file_exists() else "stdout"
 
 
 def _audit_lines(correlation_id: str, source: str) -> list:
+    if source == "local_file":
+        local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
+        if local_audit:
+            _refresh_local_audit_cache(local_audit)
+            hit = _LOCAL_AUDIT_CACHE.get(correlation_id)
+            return [hit] if hit else []
+        return []
     if source == "file":
         _, out, _ = docker_exec(GATEWAY_CONTAINER, ["grep", "-F", correlation_id, AUDIT_FILE])
         lines = out.splitlines()
@@ -312,9 +381,15 @@ def find_waf_evidence(
 
 def seen_by_app(correlation_id: str, timeout: float = 2.0) -> bool:
     """True if the vulnerable app logged a request with this correlation ID."""
+    local_app_log = os.getenv("WAF_LOCAL_APP_LOG_FILE")
     deadline = time.time() + timeout
     while True:
-        for line in docker_logs(APP_CONTAINER, tail=300).splitlines():
+        if local_app_log and os.path.exists(local_app_log):
+            with open(local_app_log, "r", encoding="utf-8", errors="replace") as fp:
+                lines = fp.readlines()[-500:]
+        else:
+            lines = docker_logs(APP_CONTAINER, tail=300).splitlines()
+        for line in lines:
             if correlation_id in line and line.lstrip().startswith("{"):
                 try:
                     if json.loads(line).get("correlation_id") == correlation_id:

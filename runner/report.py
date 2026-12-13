@@ -116,6 +116,17 @@ def save_metrics_to_db(metrics: dict, batch_id: str, config_revision: str = "C0"
                     regression_pass_rate
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (batch_id) DO UPDATE SET
+                    config_revision = EXCLUDED.config_revision,
+                    total_attempted = EXCLUDED.total_attempted,
+                    total_evaluable = EXCLUDED.total_evaluable,
+                    total_invalid = EXCLUDED.total_invalid,
+                    total_inconclusive = EXCLUDED.total_inconclusive,
+                    detection_rate = EXCLUDED.detection_rate,
+                    blocking_rate = EXCLUDED.blocking_rate,
+                    detection_fpr = EXCLUDED.detection_fpr,
+                    blocking_fpr = EXCLUDED.blocking_fpr,
+                    regression_pass_rate = COALESCE(EXCLUDED.regression_pass_rate, evaluation_metrics.regression_pass_rate)
                 RETURNING id
                 """,
                 (

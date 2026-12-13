@@ -8,6 +8,7 @@ import os
 import json
 import re
 import urllib.parse
+import requests
 
 from manager import docker_exec
 
@@ -60,7 +61,14 @@ def check_lfi_file_disclosure(client_response: dict) -> dict:
 
 
 def get_mock_logs(correlation_id: str = None) -> list:
-    """Reads mock-internal access logs from inside its container (backend network is isolated)."""
+    """Reads mock-internal access logs directly via MOCK_DIRECT_URL or via docker exec."""
+    direct_url = os.getenv("MOCK_DIRECT_URL")
+    if direct_url:
+        params = {"correlation_id": correlation_id} if correlation_id else None
+        r = requests.get(f"{direct_url.rstrip('/')}/logs", params=params, timeout=2.0)
+        r.raise_for_status()
+        return [e for e in r.json() if not e.get("path", "").startswith(("/logs", "/health", "/reset"))]
+
     url = f"{MOCK_INTERNAL_URL}/logs"
     if correlation_id:
         url += f"?correlation_id={correlation_id}"

@@ -74,7 +74,7 @@ def apply_gateway_profile(profile: str) -> tuple:
     Applies the specified WAF profile (Spec 2.0 / Tuning):
     - 'c0_baseline': Baseline exclusions (empty/comments only).
     - 'c1_tuned': Injects surgical exclusions from exclusions_c1.conf.
-    Then executes 'nginx -s reload' inside wb-gateway.
+    Then reloads nginx (local WAF_LOCAL_RELOAD_CMD or inside wb-gateway).
     """
     if profile == "c1_tuned":
         c1_file = os.path.join(REPO_DIR, "gateway", "modsec", "rules", "exclusions_c1.conf")
@@ -82,12 +82,26 @@ def apply_gateway_profile(profile: str) -> tuple:
         if os.path.exists(c1_file):
             with open(c1_file, "r", encoding="utf-8") as f:
                 content = f.read()
-        rc, _, err = manager.docker_exec("wb-gateway", ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"], user="root")
-        if rc != 0:
-            return False, f"Failed to inject C1 exclusions: {err}"
     else:
         content = "# C0 Baseline (No exclusions active)\n"
-        manager.docker_exec("wb-gateway", ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"], user="root")
+
+    local_excl = os.getenv("WAF_LOCAL_EXCLUSIONS_CONF")
+    if local_excl:
+        os.makedirs(os.path.dirname(local_excl), exist_ok=True)
+        with open(local_excl, "w", encoding="utf-8") as f:
+            f.write(content.rstrip() + "\n")
+        ok, err = manager._run_local_reload()
+        if not ok:
+            return False, f"Local nginx reload failed: {err}"
+        return True, f"Profile '{profile}' active (local)"
+
+    rc, _, err = manager.docker_exec(
+        "wb-gateway",
+        ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"],
+        user="root",
+    )
+    if rc != 0:
+        return False, f"Failed to inject {profile} exclusions: {err}"
 
     rc, _, err = manager.docker_exec("wb-gateway", ["nginx", "-s", "reload"], user="root")
     if rc != 0:
@@ -151,8 +165,10 @@ def verify_fixture() -> tuple:
 def run_oracle(case: dict, client_res: dict, correlation_id: str) -> dict:
     family = case["family"]
     if family == "SQL Injection":
-        submitted_user = json.loads(case.get("body") or "{}").get("username", "")
-        return check_sqli_backend_effect(submitted_user)
+        body_dict = json.loads(case.get("body") or "{}")
+        submitted_user = body_dict.get("username", "")
+        submitted_password = body_dict.get("password", "")
+        return check_sqli_backend_effect(submitted_user, submitted_password)
     if family == "Reflected XSS":
         return check_xss_reflection(client_res, xss_probe_for(case))
     if family == "Path Traversal":
@@ -170,6 +186,12 @@ def git_commit() -> str:
 
 
 def gateway_settings() -> str:
+    local_main = os.getenv("WAF_LOCAL_MAIN_CONF")
+    if local_main and os.path.exists(local_main):
+        with open(local_main, "r", encoding="utf-8") as fp:
+            m = [l.strip() for l in fp if l.strip().startswith("SecRuleEngine")]
+        engine_line = m[0] if m else "SecRuleEngine unknown"
+        return f"LOCAL_GATEWAY; {engine_line}; PL=1; INBOUND=5; OUTBOUND=4"
     rc, out, _ = manager.docker_exec(manager.GATEWAY_CONTAINER, ["printenv"])
     if rc != 0:
         return "unavailable"
@@ -201,12 +223,20 @@ def parse_args():
     p.add_argument("--reps", type=int, default=REPETITIONS, help="repetitions per case")
     p.add_argument("--profile", choices=["c0_baseline", "c1_tuned"], default="c0_baseline", help="WAF profile (c0_baseline vs c1_tuned)")
     p.add_argument("--run-id", dest="run_id", help="Explicit run_id identifier for database tagging")
+    p.add_argument("--output-prefix", dest="output_prefix", default=None, help="Optional filename prefix for exported CSVs")
+    p.add_argument("--exclude-holdout", action="store_true", help="Exclude HOLD-* cases from run")
+    p.add_argument("--holdout-only", action="store_true", help="Run only HOLD-* regression cases")
+    p.add_argument("--no-sync", action="store_true", help="Skip event-db synchronization")
     return p.parse_args()
 
 
 def run_experiment_batch():
     args = parse_args()
     cases = load_all_cases()
+    if args.holdout_only:
+        cases = [c for c in cases if c["case_id"].startswith("HOLD-")]
+    elif args.exclude_holdout:
+        cases = [c for c in cases if not c["case_id"].startswith("HOLD-")]
     if args.case:
         wanted = {c.strip() for arg in args.case for c in arg.split(",") if c.strip()}
         unknown = wanted - {c["case_id"] for c in cases}
@@ -327,6 +357,8 @@ def run_experiment_batch():
                         "state": state,
                         "repetition": rep,
                         "correlation_id": correlation_id,
+                        "method": case.get("method"),
+                        "endpoint": case.get("endpoint"),
                         "client_status": client_res.get("status_code"),
                         "latency_ms": round(client_res["latency_ms"], 2) if client_res.get("latency_ms") else None,
                         "reset_ms": round(reset_ms, 2) if reset_ms else None,
@@ -360,12 +392,16 @@ def run_experiment_batch():
     results = mark_flaky(results)
 
     results_dir = os.path.join(RUNNER_DIR, "results")
-    export_csv(results, os.path.join(results_dir, f"{batch_id}.csv"))
-    summary = export_summary_csv(results, os.path.join(results_dir, f"{batch_id}_summary.csv"))
+    prefix = args.output_prefix or batch_id
+    csv_path = os.path.join(results_dir, f"{prefix}.csv")
+    export_csv(results, csv_path)
+    summary = export_summary_csv(results, os.path.join(results_dir, f"{prefix}_summary.csv"))
 
     latency = profiler.summary()
     meta = {
         "batch_id": batch_id,
+        "run_id": run_id,
+        "profile": args.profile,
         "started": started,
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "commit": git_commit(),
@@ -378,16 +414,25 @@ def run_experiment_batch():
         "gateway_url": GATEWAY_URL,
     }
     pd.DataFrame(list(meta.items()), columns=["key", "value"]).to_csv(
-        os.path.join(results_dir, f"{batch_id}_meta.csv"), index=False
+        os.path.join(results_dir, f"{prefix}_meta.csv"), index=False
     )
 
-    print_summary(calculate_metrics(results), summary, latency)
+    metrics = calculate_metrics(results)
+    print_summary(metrics, summary, latency)
 
-    csv_path = os.path.join(results_dir, f"{batch_id}.csv")
-    if sync_csv_to_event_db:
+    # Compute Holdout RPR if HOLD-* cases are present
+    hold_rows = [r for r in results if str(r.get("case_id", "")).startswith("HOLD-") and r.get("state") != "Direct-to-App" and r.get("validity") == "VALID"]
+    rpr = None
+    if hold_rows:
+        hold_pass = sum(1 for r in hold_rows if r.get("metric_cell") in ("TP_D", "TN_D", "TP_B", "TN_B"))
+        rpr = round(hold_pass / len(hold_rows) * 100.0, 2)
+        print(f"Holdout RPR = {rpr}% ({hold_pass} / {len(hold_rows)})")
+
+    cfg_rev = "C1" if args.profile == "c1_tuned" else "C0"
+    if sync_csv_to_event_db and not args.no_sync:
         try:
             print("[*] Synchronizing benchmark records to PostgreSQL event-db...")
-            sync_csv_to_event_db(csv_path)
+            sync_csv_to_event_db(csv_path, config_revision=cfg_rev, regression_pass_rate=rpr)
         except Exception as e:
             print(f"[-] Event-DB sync skipped or failed: {e}")
 
