@@ -1,11 +1,13 @@
+// app/src/routes/xss.js
+// Javascript / Node.js 20 / Express / CWE-79 Reflected XSS
+
 const express = require('express');
 const router = express.Router();
-const db = require('../db');
 
 router.get('/search', async (req, res) => {
   const query = req.query.q || '';
 
-  // VULNERABLE: Phản hồi trực tiếp chuỗi q vào DOM HTML mà không encode (CWE-79)
+  // VULNERABLE: Direct reflection of parameter q into HTML DOM without escaping (CWE-79)
   const htmlResponse = `
     <!DOCTYPE html>
     <html lang="en">

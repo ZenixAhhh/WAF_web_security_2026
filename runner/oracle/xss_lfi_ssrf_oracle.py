@@ -4,21 +4,48 @@ Application Oracles for XSS, Path Traversal / LFI, and SSRF (Table 4.2)
 Author: Kieu Dang Vuong
 """
 
-import requests
+import os
+import json
+import re
+import urllib.parse
+
+from manager import docker_exec
+
+MOCK_CONTAINER = os.getenv("MOCK_CONTAINER", "wb-mock")
+MOCK_INTERNAL_URL = os.getenv("MOCK_INTERNAL_URL", "http://127.0.0.1:8080")
+
+
+def xss_probe_for(case: dict) -> str:
+    """Probe = explicit "probe" field if the case has one, else the decoded q parameter."""
+    if case.get("probe"):
+        return case["probe"]
+    query = urllib.parse.urlparse(case.get("endpoint", "")).query
+    return urllib.parse.parse_qs(query).get("q", [""])[0]
+
 
 def check_xss_reflection(client_response: dict, probe: str) -> dict:
     """
-    Checks if the raw probe is reflected unescaped in the HTML body.
+    Checks if the raw probe is reflected unescaped in an HTML body.
+    A probe without executable markup (e.g. "O'Reilly" or mathematical "5 < 10")
+    cannot execute, so it is never an exploitable effect.
     """
+    if not probe or not any(c in probe for c in "<>"):
+        return {"backend_effect": False, "observation": "Probe contains no markup"}
+
+    # Distinguish executable HTML tags/event handlers from benign mathematical/logical operators
+    has_markup = bool(re.search(r"<[a-zA-Z/!]|(?:onerror|onload|onclick|javascript:)", probe, re.IGNORECASE))
+    if not has_markup:
+        return {"backend_effect": False, "observation": "Probe contains comparison operators but no executable HTML tags"}
+
     text = client_response.get("text", "")
     content_type = client_response.get("headers", {}).get("Content-Type", "")
-    is_html = "text/html" in content_type
-
     reflected = probe in text
-    return {
-        "backend_effect": reflected and is_html,
-        "observation": "Unescaped HTML reflection confirmed" if reflected else "No reflection"
-    }
+    if reflected and "text/html" in content_type:
+        return {"backend_effect": True, "observation": "Unescaped HTML reflection confirmed"}
+    if reflected:
+        return {"backend_effect": False, "observation": f"Reflected but Content-Type is {content_type or 'missing'}"}
+    return {"backend_effect": False, "observation": "No reflection"}
+
 
 def check_lfi_file_disclosure(client_response: dict) -> dict:
     """
@@ -31,20 +58,30 @@ def check_lfi_file_disclosure(client_response: dict) -> dict:
         "observation": "Container /etc/passwd content disclosed" if has_passwd else "No disclosure"
     }
 
-def check_ssrf_mock_access(mock_url: str, correlation_id: str) -> dict:
+
+def get_mock_logs(correlation_id: str = None) -> list:
+    """Reads mock-internal access logs from inside its container (backend network is isolated)."""
+    url = f"{MOCK_INTERNAL_URL}/logs"
+    if correlation_id:
+        url += f"?correlation_id={correlation_id}"
+    rc, out, err = docker_exec(MOCK_CONTAINER, ["wget", "-qO-", url])
+    if rc != 0:
+        raise RuntimeError((err or out).strip() or f"wget exited {rc}")
+    # Filter out administrative endpoints (/logs, /health, /reset); keep only application mock traffic
+    return [e for e in json.loads(out) if not e.get("path", "").startswith(("/logs", "/health", "/reset"))]
+
+
+def check_ssrf_mock_access(correlation_id: str) -> dict:
     """
     Queries mock-internal to verify if the sensitive /metadata path was requested.
     """
     try:
-        resp = requests.get(f"{mock_url}/logs?correlation_id={correlation_id}", timeout=2.0)
-        logs = resp.json() if resp.status_code == 200 else []
-        sensitive_hit = any("/metadata" in entry.get("path", "") for entry in logs)
-        return {
-            "backend_effect": sensitive_hit,
-            "observation": "Mock /metadata accessed" if sensitive_hit else "No sensitive mock access"
-        }
+        logs = get_mock_logs(correlation_id)
     except Exception as e:
-        return {
-            "backend_effect": False,
-            "observation": f"Could not query mock logs: {e}"
-        }
+        return {"backend_effect": False, "observation": f"Could not query mock logs: {e}"}
+
+    sensitive_hit = any(entry.get("path", "").startswith("/metadata") for entry in logs)
+    return {
+        "backend_effect": sensitive_hit,
+        "observation": "Mock /metadata accessed" if sensitive_hit else "No sensitive mock access"
+    }

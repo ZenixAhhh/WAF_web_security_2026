@@ -2,44 +2,60 @@
 """
 Application Oracle for SQL Injection (Table 4.2)
 Verifies whether an unauthorized session was issued into PostgreSQL app-db.
+app-db sits on the isolated backend network, so it is queried through docker exec.
 Author: Kieu Dang Vuong
 """
 
 import os
-import psycopg2
 
-def check_sqli_backend_effect(db_host: str, correlation_id: str, submitted_user: str) -> dict:
+from manager import docker_exec
+
+DB_CONTAINER = os.getenv("APP_DB_CONTAINER", "wb-app-db")
+DB_NAME = os.getenv("APP_DB_NAME", "vulnerable_db")
+DB_USER = os.getenv("APP_DB_USER", "app_user")
+
+
+def run_sql(sql: str) -> list:
+    """Runs a query with psql inside app-db. Returns rows as lists of strings."""
+    rc, out, err = docker_exec(DB_CONTAINER, ["psql", "-U", DB_USER, "-d", DB_NAME, "-t", "-A", "-F", "\t", "-c", sql])
+    if rc != 0:
+        raise RuntimeError((err or out).strip() or f"psql exited {rc}")
+    return [line.split("\t") for line in out.splitlines() if line.strip()]
+
+
+def get_fixture_counts() -> dict:
+    row = run_sql(
+        "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM articles), (SELECT count(*) FROM sessions);"
+    )[0]
+    return {"users": int(row[0]), "articles": int(row[1]), "sessions": int(row[2])}
+
+
+def check_sqli_backend_effect(submitted_user: str) -> dict:
     """
-    Checks if a session was created in the sessions table for an unauthorized injection.
+    Chỉ công nhận bị tấn công thành công khi session mới nhất được cấp cho 'admin'
+    nhưng thông tin đăng nhập gửi lên chứa cú pháp SQL injection.
+    Đăng nhập hợp lệ của alice, bob hoặc các ca GET không bị tính là backend effect.
     """
     try:
-        conn = psycopg2.connect(
-            host=db_host,
-            port=int(os.getenv("APP_DB_PORT", "5432")),
-            dbname=os.getenv("APP_DB_NAME", "vulnerable_db"),
-            user=os.getenv("APP_DB_USER", "app_user"),
-            password=os.getenv("APP_DB_PASSWORD", "app_secret_pass"),
-            connect_timeout=3
-        )
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, session_token, username FROM sessions ORDER BY id DESC LIMIT 1;")
-            row = cur.fetchone()
-        conn.close()
+        rows = run_sql("SELECT id, session_token, username FROM sessions ORDER BY id DESC LIMIT 1;")
+    except Exception as e:
+        return {"backend_effect": False, "error": str(e), "observation": f"Database check failed: {e}"}
 
-        if row:
-            # If the session belongs to admin but submitted username was an injection payload
+    if rows:
+        row = rows[0]
+        session_id = row[0]
+        session_token = row[1] if len(row) > 1 else ""
+        session_user = row[2] if len(row) > 2 else row[0]
+
+        is_injection = any(token in (submitted_user or "") for token in ("'", "--", "/*", "UNION", "OR"))
+        if session_user == "admin" and is_injection:
             return {
                 "backend_effect": True,
-                "observation": f"Unauthorized session issued to user: {row[2]}",
-                "session_token": row[1]
+                "observation": f"SQLi thành công: Cấp session trái phép cho quản trị viên ({session_user})",
+                "session_token": session_token,
             }
         return {
             "backend_effect": False,
-            "observation": "No session found in database"
+            "observation": f"Xác thực hợp lệ cho người dùng ({session_user})",
         }
-    except Exception as e:
-        return {
-            "backend_effect": False,
-            "error": str(e),
-            "observation": f"Database check failed: {e}"
-        }
+    return {"backend_effect": False, "observation": "No session found in database"}

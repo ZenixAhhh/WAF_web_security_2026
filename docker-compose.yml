@@ -1,8 +1,6 @@
-version: '3.8'
-
 services:
   # ============================================================================
-  # 1. WAF GATEWAY (Nginx + ModSecurity v3 + OWASP CRS v4.0.0) [Phụ trách: Dương]
+  # 1. WAF GATEWAY (Nginx + ModSecurity v3 + OWASP CRS v4.0.0) [Owner: Duong]
   # ============================================================================
   waf-gateway:
     container_name: wb-gateway
@@ -18,24 +16,33 @@ services:
       - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
       - BACKEND_HOST=vulnerable-app
       - BACKEND_PORT=3000
+      - DASHBOARD_HOST=dashboard
+      - DASHBOARD_PORT=8501
     volumes:
       - waf_audit_logs:/var/log/modsec
     networks:
       - frontend-net
+      - logging-net
     depends_on:
       vulnerable-app:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
 
   # ============================================================================
-  # 2. VULNERABLE TARGET APPLICATION (Node.js 20 / Express) [Phụ trách: Đạt]
+  # 2. VULNERABLE TARGET APPLICATION (Node.js 20 / Express) [Owner: Dat]
   # ============================================================================
   vulnerable-app:
     container_name: wb-app
     build:
       context: ./app
       dockerfile: Dockerfile
-    # Port 8001 mở DUY NHẤT trên Loopback 127.0.0.1 cho Test Runner đo Direct Baseline
+    # Port 8001 bound EXCLUSIVELY to Loopback 127.0.0.1 for Test Runner Direct Baseline
     ports:
       - "127.0.0.1:${DIRECT_APP_PORT:-8001}:3000"
     environment:
@@ -63,7 +70,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 3. TARGET DATABASE (PostgreSQL 16) [Phụ trách: Đạt]
+  # 3. TARGET DATABASE (PostgreSQL 16) [Owner: Dat]
   # ============================================================================
   app-db:
     container_name: wb-app-db
@@ -87,7 +94,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 4. MOCK INTERNAL SERVICE (Private HTTP Target cho SSRF) [Phụ trách: Đạt]
+  # 4. MOCK INTERNAL SERVICE (Private HTTP Target for SSRF) [Owner: Dat]
   # ============================================================================
   mock-internal:
     container_name: wb-mock
@@ -105,7 +112,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 5. TELEMETRY WORKER (Log Parser & Correlation Engine) [Phụ trách: Phan]
+  # 5. TELEMETRY WORKER (Log Parser & Correlation Engine) [Owner: Phan]
   # ============================================================================
   telemetry-worker:
     container_name: wb-telemetry
@@ -116,6 +123,9 @@ services:
       - waf_audit_logs:/var/log/modsec:ro
     environment:
       - LOG_FILE_PATH=/var/log/modsec/audit.log
+      - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
+      - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
+      - CORRELATION_TIMEOUT_S=${CORRELATION_TIMEOUT_S:-5}
       - EVENT_DB_HOST=event-db
       - EVENT_DB_PORT=5432
       - EVENT_DB_NAME=${EVENT_DB_NAME:-wafbench_events}
@@ -129,11 +139,13 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 6. TELEMETRY EVENT DATABASE (PostgreSQL 16) [Phụ trách: Phan]
+  # 6. TELEMETRY EVENT DATABASE (PostgreSQL 16) [Owner: Phan]
   # ============================================================================
   event-db:
     container_name: wb-event-db
     image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${EVENT_DB_PORT:-5432}:5432"
     environment:
       - POSTGRES_DB=${EVENT_DB_NAME:-wafbench_events}
       - POSTGRES_USER=${EVENT_DB_USER:-telemetry_user}
@@ -152,7 +164,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 7. DASHBOARD (Streamlit Analytics UI :8501) [Phụ trách: Phan]
+  # 7. DASHBOARD (Streamlit Analytics UI :8501) [Owner: Phan]
   # ============================================================================
   dashboard:
     container_name: wb-dashboard
@@ -175,17 +187,17 @@ services:
     restart: unless-stopped
 
 # ==============================================================================
-# MẠNG & VOLUME
+# NETWORKS & VOLUMES
 # ==============================================================================
 networks:
-  # Mạng nối WAF Gateway và Vulnerable App (chỉ app và gateway thấy nhau)
+  # Ingress network connecting WAF Gateway and Vulnerable App
   frontend-net:
     driver: bridge
-  # Mạng backend cách ly hoàn toàn (App, App-DB, Mock-Service; Gateway KHÔNG thể chạm trực tiếp)
+  # Completely isolated backend network (App, App-DB, Mock-Service; Gateway cannot access directly)
   backend-net:
     driver: bridge
     internal: true
-  # Mạng logging cách ly cho Telemetry Worker, Event-DB và Dashboard
+  # Isolated logging network for Telemetry Worker, Event-DB, and Dashboard
   logging-net:
     driver: bridge
     internal: false

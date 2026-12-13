@@ -1,0 +1,12 @@
+{
+  "case_id": "XSS-EDGE-01",
+  "family": "Reflected XSS",
+  "label": "edge",
+  "endpoint": "/search?q=tutorial+on+how+to+use+fetch(url)+in+javascript",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

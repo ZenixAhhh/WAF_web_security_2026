@@ -1,3 +1,6 @@
+// app/src/routes/fetch.js
+// Javascript / Node.js 20 / Express / CWE-918 Server-Side Request Forgery
+
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
@@ -6,12 +9,16 @@ router.post('/fetch', async (req, res) => {
   const { url } = req.body || {};
 
   if (!url) {
-    return res.status(400).json({ error: 'URL parameter is required in JSON body' });
+    return res.status(400).json({ error: 'URL parameter is required in JSON body', correlation_id: req.correlationId });
   }
 
   try {
-    // VULNERABLE: Thực hiện HTTP GET tới URL người dùng cung cấp (SSRF - CWE-918)
-    const response = await axios.get(url, {
+    // VULNERABLE: Dispatches outbound HTTP GET request to user-supplied URL (SSRF - CWE-918)
+    // In Docker container environment, loopback requests to port 8080 target the internal mock container
+    const mockBase = process.env.MOCK_SERVICE_URL || 'http://mock-internal:8080';
+    const dispatchUrl = url.replace(/^http:\/\/(?:127\.0\.0\.1|localhost):8080/, mockBase);
+
+    const response = await axios.get(dispatchUrl, {
       timeout: 3000,
       headers: {
         'X-Request-ID': req.correlationId,

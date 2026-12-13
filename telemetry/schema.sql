@@ -1,75 +1,124 @@
 -- ==============================================================================
--- Normalized WAFBench Event Schema (PostgreSQL 16) - Bảng 4.3 & 4.6
+-- WAFBench Normalized Event Store Schema (PostgreSQL 16)
+-- Conforming to Table 4.3 (Normalized Events) & Table 4.6 (Evaluation Metrics)
 -- ==============================================================================
 
-DROP TABLE IF EXISTS evaluation_metrics;
-DROP TABLE IF EXISTS normalized_events;
+DROP TABLE IF EXISTS ingest_offsets CASCADE;
+DROP TABLE IF EXISTS waf_audit_events CASCADE;
+DROP TABLE IF EXISTS evaluation_metrics CASCADE;
+DROP TABLE IF EXISTS normalized_events CASCADE;
 
+-- ------------------------------------------------------------------------------
+-- Table 4.3: Normalized Events (3-Tier Correlated Telemetry Records)
+-- ------------------------------------------------------------------------------
 CREATE TABLE normalized_events (
     id SERIAL PRIMARY KEY,
-    
-    -- Identity Fields
-    run_id VARCHAR(64) NOT NULL,
-    batch_id VARCHAR(64),
-    case_id VARCHAR(64) NOT NULL,
-    family_id VARCHAR(64) NOT NULL,
-    label VARCHAR(32) NOT NULL,              -- malicious / benign / edge
-    state VARCHAR(32) NOT NULL,              -- Direct-to-App / DetectionOnly / Blocking
-    repetition INT DEFAULT 1,
-    correlation_id VARCHAR(64) NOT NULL,
-    timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 
-    -- WAF Telemetry Fields (from ModSecurity Audit Log)
-    waf_txn_id VARCHAR(64),
-    matched_rule_ids JSONB DEFAULT '[]'::jsonb,
-    inbound_score INT DEFAULT 0,
-    disruptive_action VARCHAR(64),           -- e.g., 'block', 'allow', 'none'
-    interrupt_phase INT,
-    audit_ref TEXT,
+    -- Identity & Correlation Fields
+    correlation_id VARCHAR(64) UNIQUE NOT NULL,    -- Injected X-Request-ID (1:1 universal join key)
+    run_id VARCHAR(64) NOT NULL,                    -- Execution run identifier
+    batch_id VARCHAR(64),                           -- Evaluation batch identifier
+    case_id VARCHAR(64) NOT NULL,                   -- Test case ID (e.g., SQLI-001)
+    family_id VARCHAR(64) NOT NULL,                 -- Threat category (SQLi, XSS, Path_Trav, SSRF)
+    label VARCHAR(32) NOT NULL,                     -- Ground truth label: malicious | benign | edge
+    state VARCHAR(32) NOT NULL,                     -- WAF mode: Direct-to-App | DetectionOnly | Blocking
+    repetition INT DEFAULT 1,                       -- Repetition sequence index (1..3)
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 
-    -- Client Observation Fields (from Test Runner Capture)
-    method VARCHAR(16),
-    endpoint TEXT,
-    client_status INT,
-    request_sha256 VARCHAR(64),
-    response_body_snippet TEXT,
+    -- Tier 1: Client Observation Fields (Test Runner Capture)
+    client_ip VARCHAR(45),                          -- Origin IP of the test runner
+    method VARCHAR(16),                             -- HTTP method (GET, POST)
+    endpoint TEXT,                                  -- Target URI path (/login, /search, etc.)
+    client_status INT,                              -- HTTP status code observed by client (200, 403, etc.)
+    latency_ms DOUBLE PRECISION,                    -- Round-trip request latency observed by client in ms
+    request_sha256 VARCHAR(64),                     -- SHA-256 fingerprint of request payload
+    response_body_snippet TEXT,                     -- Snippet of HTTP response body received by client
 
-    -- Application Oracle Fields (from Express app / mock-internal)
-    app_received BOOLEAN DEFAULT FALSE,
-    app_log_ref TEXT,
-    oracle_observation TEXT,                 -- e.g., 'unauthorized_session_issued', 'etc_passwd_disclosed'
+    -- Tier 2: WAF Telemetry Fields (ModSecurity v3 Native JSON Audit Log -> ECS-lite)
+    waf_txn_id VARCHAR(64),                         -- ModSecurity internal transaction unique_id
+    matched_rule_ids JSONB DEFAULT '[]'::jsonb,     -- Array of all triggered CRS Rule IDs
+    root_rule_id INT,                               -- Primary offending CRS Rule ID (e.g., 942100)
+    root_rule_name TEXT,                            -- Descriptive label of primary CRS rule
+    inbound_score INT DEFAULT 0,                    -- Cumulative inbound anomaly score (e.g., from 949110)
+    outbound_score INT DEFAULT 0,                   -- Cumulative outbound anomaly score (from 959100)
+    disruptive_action VARCHAR(64),                  -- WAF action outcome: 'block' | 'allow' | 'none'
+    interrupt_phase INT,                            -- ModSecurity evaluation phase of disruptive action (e.g., 2)
+    waf_engine_mode VARCHAR(32),                    -- producer.secrules_engine: Enabled | DetectionOnly | Disabled
+    waf_http_code INT,                              -- Response code recorded by ModSecurity
+    waf_payload_snippet TEXT,                       -- Offending substring triggering the rule (messages.data)
+    waf_matched_variable TEXT,                      -- Variable/parameter inspected (e.g., ARGS:username)
+    raw_log_ref TEXT,                               -- Pointer or SHA-256 reference to raw audit.log entry
 
-    -- Derived Evaluation Fields
-    detected BOOLEAN DEFAULT FALSE,
-    backend_effect BOOLEAN DEFAULT FALSE,
-    validity VARCHAR(32) DEFAULT 'VALID',    -- VALID / E_HEALTH / E_FIXTURE / E_MODE / E_CORRELATION, etc.
-    invalid_reason TEXT,
-    verdict VARCHAR(32),                     -- PASS / FAIL / INVALID / INCONCLUSIVE
-    metric_cell VARCHAR(32)                  -- TP_D, FN_D, TP_B, FN_B, FP_D, TN_D, FP_B, TN_B
+    -- Tier 3: Application Oracle Fields (Target App / Mock Internal State)
+    app_received BOOLEAN DEFAULT NULL,              -- Did the request reach the backend app? NULL = not checked
+    app_log_ref TEXT,                               -- Backend app log transaction trace ID
+    oracle_observation TEXT,                        -- Oracle state diagnosis (e.g., unauthorized_session)
+
+    -- Derived Evaluation Fields & Verdicts
+    detected BOOLEAN DEFAULT FALSE,                 -- True if 949110/959100/custom rule fired or score >= threshold
+    backend_effect BOOLEAN DEFAULT FALSE,           -- True if application oracle confirmed compromise
+    validity VARCHAR(32) DEFAULT 'VALID',           -- VALID | E_HEALTH | E_FIXTURE | E_MODE | E_CORRELATION | I_*
+    invalid_reason TEXT,                            -- Explanation if validity != 'VALID'
+    verdict VARCHAR(32),                            -- PASS | FAIL | INVALID | INCONCLUSIVE
+    metric_cell VARCHAR(32) DEFAULT 'PENDING_TELEMETRY', -- TP_D..TN_B | BASELINE | NULL when excluded
+    correlated_at TIMESTAMP WITH TIME ZONE,         -- Set by the Correlation Engine; NULL = still pending
+    runner_validity VARCHAR(32),                    -- Validity the runner wrote, kept for re-correlation
+    runner_invalid_reason TEXT
 );
 
--- Bảng lưu trữ chỉ số tổng hợp theo từng batch chạy
+-- ------------------------------------------------------------------------------
+-- Stage 2 staging: one parsed audit record per correlation_id.
+-- The WAF can log a request before the runner has inserted its row, so the
+-- record is kept here and joined later instead of being lost.
+-- ------------------------------------------------------------------------------
+CREATE TABLE waf_audit_events (
+    correlation_id VARCHAR(64) PRIMARY KEY,
+    waf_txn_id VARCHAR(64),
+    parsed JSONB NOT NULL,                          -- Output of log_parser.parse_audit_record
+    received_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ------------------------------------------------------------------------------
+-- Durable read position of the audit log (survives worker restarts)
+-- ------------------------------------------------------------------------------
+CREATE TABLE ingest_offsets (
+    log_path TEXT PRIMARY KEY,
+    inode BIGINT,                                   -- Detects rotation: a new file has a new inode
+    file_offset BIGINT NOT NULL DEFAULT 0,          -- Byte offset after the last fully processed line
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ------------------------------------------------------------------------------
+-- Table 4.6: Evaluation Metrics (Batch-level Aggregated Benchmark Results)
+-- ------------------------------------------------------------------------------
 CREATE TABLE evaluation_metrics (
     id SERIAL PRIMARY KEY,
-    batch_id VARCHAR(64) NOT NULL,
-    config_revision VARCHAR(64) NOT NULL,    -- C0 or C1
+    batch_id VARCHAR(64) UNIQUE NOT NULL,           -- Batch run identifier
+    config_revision VARCHAR(64) NOT NULL DEFAULT 'C0', -- WAF config baseline: C0 (Default) or C1 (Tuned)
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    
-    total_attempted INT DEFAULT 0,
-    total_evaluable INT DEFAULT 0,
-    total_invalid INT DEFAULT 0,
-    total_inconclusive INT DEFAULT 0,
-    
-    detection_rate NUMERIC(5,2),             -- DR = TP_D / (TP_D + FN_D)
-    blocking_rate NUMERIC(5,2),              -- BR = TP_B / (TP_B + FN_B)
-    detection_fpr NUMERIC(5,2),              -- Detection FPR = FP_D / (FP_D + TN_D)
-    blocking_fpr NUMERIC(5,2),               -- Blocking FPR = FP_B / (FP_B + TN_B)
-    regression_pass_rate NUMERIC(5,2)        -- RPR (nếu có C1)
+
+    -- Pre-filtering & Sample Accounting
+    total_attempted INT DEFAULT 0,                  -- Total probes dispatched
+    total_evaluable INT DEFAULT 0,                  -- Cases passing baseline and validity gates
+    total_invalid INT DEFAULT 0,                    -- Discarded due to environment/fixture fault
+    total_inconclusive INT DEFAULT 0,               -- Undetermined state (excluded from BR denominator)
+
+    -- Core Quantitative Benchmark KPIs
+    detection_rate NUMERIC(5,2),                    -- DR = TP_D / (TP_D + FN_D) * 100%
+    blocking_rate NUMERIC(5,2),                     -- BR = TP_B / (TP_B + FN_B) * 100%
+    detection_fpr NUMERIC(5,2),                     -- Detection FPR = FP_D / (FP_D + TN_D) * 100%
+    blocking_fpr NUMERIC(5,2),                      -- Blocking FPR = FP_B / (FP_B + TN_B) * 100%
+    regression_pass_rate NUMERIC(5,2)               -- RPR = Pass_C1 / Total_C0 * 100%
 );
 
--- Đánh Index tối ưu hóa truy vấn
-CREATE INDEX idx_events_correlation_id ON normalized_events(correlation_id);
-CREATE INDEX idx_events_run_id ON normalized_events(run_id);
-CREATE INDEX idx_events_case_id ON normalized_events(case_id);
-CREATE INDEX idx_events_state ON normalized_events(state);
-CREATE INDEX idx_events_verdict ON normalized_events(verdict);
+-- ------------------------------------------------------------------------------
+-- Performance & Query Optimization Indexes
+-- ------------------------------------------------------------------------------
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_correlation_id ON normalized_events(correlation_id);
+CREATE INDEX IF NOT EXISTS idx_events_batch_id ON normalized_events(batch_id);
+CREATE INDEX IF NOT EXISTS idx_events_run_id ON normalized_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_events_case_id ON normalized_events(case_id);
+CREATE INDEX IF NOT EXISTS idx_events_state ON normalized_events(state);
+CREATE INDEX IF NOT EXISTS idx_events_verdict ON normalized_events(verdict);
+CREATE INDEX IF NOT EXISTS idx_events_metric_cell ON normalized_events(metric_cell);
+CREATE INDEX IF NOT EXISTS idx_events_pending ON normalized_events(created_at) WHERE correlated_at IS NULL;
