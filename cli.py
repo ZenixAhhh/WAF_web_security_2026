@@ -393,46 +393,39 @@ def show_workflow_diagram():
         box=DEFAULT_BOX
     ))
 
-    tree = Tree("[bold white]WAFBench Diagnostic Pipeline[/bold white]")
+    tree = Tree("[bold white]WAFBench 5-Stage Evaluation Lifecycle[/bold white]")
 
-    # Phase 1: Client Harness
-    c_node = tree.add("[bold yellow]1. Test Client Harness (runner / cli)[/bold yellow]")
+    # Stage 1: Traffic & Attack Dispatch
+    c_node = tree.add("[bold yellow]Stage 1: Traffic & Attack Dispatch (runner / cli)[/bold yellow]")
     c_node.add("- Ingestion of test case payload from [cyan]corpus/cases/[/cyan]")
     c_node.add("- Generates unique [bold green]X-Request-ID[/bold green] (UUIDv4) for end-to-end tracing")
     c_node.add("- Computes canonical [magenta]SHA-256 request fingerprint[/magenta]")
     c_node.add("- Dispatches HTTP request: [green]:8001 (Direct Baseline)[/green] or [blue]:8080 (WAF Gateway)[/blue]")
 
-    # Tier 1
-    t1_node = tree.add("[bold cyan]2. Tier 1: Client HTTP Capture[/bold cyan]")
-    t1_node.add("- Records HTTP status code: [green]HTTP 200[/green] (allowed) vs [red]HTTP 403[/red] (blocked)")
-    t1_node.add("- Measures round-trip response latency ([cyan]ms[/cyan])")
-    t1_node.add("- Captures response headers and response payload snippet")
+    # Stage 2: Evidence Collection
+    t1_node = tree.add("[bold cyan]Stage 2: Evidence Collection (Client + WAF + Oracle)[/bold cyan]")
+    t1_node.add("- Tier 1 (Client HTTP): Records status ([green]200[/green] vs [red]403[/red]), latency ([cyan]ms[/cyan]), response snippet")
+    t1_node.add("- Tier 2 (WAF Gateway :8080): Nginx 1.26 + ModSecurity v3 + OWASP CRS v4.0.0 (PL1, Threshold=5)")
+    t1_node.add("    * [cyan]Direct-to-App (:8001)[/cyan] | [yellow]DetectionOnly (:8080)[/yellow] | [magenta]Blocking (:8080)[/magenta]")
+    t1_node.add("- Tier 3 (Backend Oracle): Queries [green]wb-app-db[/green] sessions, DOM reflection, LFI tokens, [green]wb-mock[/green] /logs")
 
-    # Tier 2
-    t2_node = tree.add("[bold yellow]3. Tier 2: WAF Perimeter Telemetry (wb-gateway :8080)[/bold yellow]")
-    t2_node.add("- Nginx 1.26 + ModSecurity v3 C++ library + OWASP CRS v4.0.0")
-    t2_node.add("- Request Inspection (Phases 1 & 2): regex matching on headers, query, body")
-    t2_node.add("- Computes Inbound Anomaly Score (threshold = 5 at Paranoia Level 1)")
-    t2_node.add("- State Engine Behavior:")
-    t2_node.add("    * [cyan]State 1 (Direct-to-App :8001)[/cyan]: Bypasses gateway completely (baseline)")
-    t2_node.add("    * [yellow]State 2 (DetectionOnly :8080)[/yellow]: Logs CRS rule hits, passes request to backend")
-    t2_node.add("    * [magenta]State 3 (Blocking :8080)[/magenta]: Intercepts attack with HTTP 403; never reaches app")
-    t2_node.add("- Writes structured JSON audit log to [cyan]/var/log/modsec/audit.log[/cyan]")
+    # Stage 3: Correlation Engine
+    t2_node = tree.add("[bold yellow]Stage 3: Correlation Engine (telemetry/worker.py & correlation.py)[/bold yellow]")
+    t2_node.add("- Tails ModSecurity serial JSON audit log ([cyan]/var/log/modsec/audit.log[/cyan])")
+    t2_node.add("- Joins Client + WAF + Backend Oracle events by [bold green]X-Request-ID[/bold green] (correlation_id)")
+    t2_node.add("- Extracts ECS-lite fields, handles timeouts, and flags missing telemetry traces")
 
-    # Tier 3
-    t3_node = tree.add("[bold green]4. Tier 3: Backend Oracle Ground Truth (wb-app, wb-app-db, wb-mock)[/bold green]")
-    t3_node.add("- Vulnerable Express app (:3000) handles request if passed by perimeter")
-    t3_node.add("- Independent Oracle probes container state directly (zero reliance on HTTP 403):")
-    t3_node.add("    * [cyan]SQLi Oracle[/cyan]: Queries PostgreSQL sessions table for unauthorized user session")
-    t3_node.add("    * [cyan]XSS Oracle[/cyan]: Inspects response body for unescaped probe tag reflection + text/html")
-    t3_node.add("    * [cyan]Path Traversal Oracle[/cyan]: Checks if /etc/passwd root tokens were disclosed")
-    t3_node.add("    * [cyan]SSRF Oracle[/cyan]: Queries internal mock server /logs for unauthorized /metadata hit")
+    # Stage 4: Classification Function
+    t3_node = tree.add("[bold green]Stage 4: Classification Function (validity_oracle & metric_cell)[/bold green]")
+    t3_node.add("- Evaluates Validity Decision Tree ([green]VALID[/green], [yellow]I_UNATTRIBUTED[/yellow], [red]E_CORRELATION[/red], etc.)")
+    t3_node.add("- Assigns confusion matrix cell ([cyan]TP_D, FN_D, TP_B, FN_B, FP_D, TN_D, FP_B, TN_B[/cyan])")
+    t3_node.add("- Persists normalized records into PostgreSQL [cyan]wb-event-db[/cyan]")
 
-    # Phase 5: Telemetry Correlation
-    cor_node = tree.add("[bold magenta]5. Telemetry Correlation & Metric Engine[/bold magenta]")
-    cor_node.add("- Telemetry daemon tails audit.log and correlates Client + WAF + Oracle by X-Request-ID")
-    cor_node.add("- Stores normalized records in PostgreSQL [cyan]wb-event-db[/cyan]")
-    cor_node.add("- Calculates formal benchmark metrics: DR, BR, FPR_D, FPR_B, RPR")
+    # Stage 5: Metrics Computation & Visualization
+    cor_node = tree.add("[bold magenta]Stage 5: Metrics Computation & Visualization (tui/ & dashboard/)[/bold magenta]")
+    cor_node.add("- Queries [green]VALID[/green] records (metric_cell != PENDING_TELEMETRY) from [cyan]normalized_events[/cyan]")
+    cor_node.add("- Computes formal KPIs: DR, BR, FPR_D, FPR_B, RPR across 4 OWASP vulnerability classes")
+    cor_node.add("- Renders 3-Tier Evidence Inspector and SOC FP/FN Triage in Terminal TUI & Web Dashboard")
 
     console.print(tree)
     console.print()
@@ -741,47 +734,82 @@ def inspect_correlated_evidence_and_export():
 
     waf = find_waf_evidence(cid, timeout=3.0)
     seen = seen_by_app(cid, timeout=1.0)
-    rc, out, _ = docker_exec(
-        "wb-event-db",
-        ["psql", "-U", "telemetry_user", "-d", "wafbench_events", "-t", "-A", "-c",
-         f"SELECT state, client_status, anomaly_score, backend_effect, metric_cell, matched_rules FROM normalized_events WHERE correlation_id='{cid}';"]
-    )
-    
-    parts = out.strip().split("|") if rc == 0 and out.strip() else []
-    state = parts[0] if len(parts) > 0 else "Unknown"
-    client_status = parts[1] if len(parts) > 1 else ("Found in WAF" if waf.get("found") else "Unknown")
-    score = parts[2] if len(parts) > 2 else (waf.get("anomaly_score") or 0)
-    effect = parts[3] if len(parts) > 3 else "False"
-    cell = parts[4] if len(parts) > 4 else "N/A"
-    rules = parts[5] if len(parts) > 5 else format_rule_list(waf.get("matched_rule_ids"))
+    from tui.db_client import fetch_event_by_correlation_id
+    db_row = fetch_event_by_correlation_id(cid)
+    if db_row:
+        evidence = {
+            "case_id": db_row.get("case_id") or "QUERY-FORENSIC",
+            "run_id": db_row.get("run_id") or f"ID-{cid[:8]}",
+            "correlation_id": cid,
+            "state": db_row.get("state") or "Unknown",
+            "method": db_row.get("method") or "Captured",
+            "endpoint": db_row.get("endpoint") or "/inspected",
+            "request_sha256": db_row.get("request_sha256") or "N/A",
+            "client_status": str(db_row.get("client_status") or "Unknown"),
+            "raw_payload": db_row.get("waf_payload_snippet") or "Retrieved from PostgreSQL",
+            "waf_txn_id": db_row.get("waf_txn_id") or "N/A",
+            "config_revision": "C0",
+            "matched_rule_ids": db_row.get("matched_rule_ids") or [],
+            "root_rule_id": db_row.get("root_rule_id"),
+            "root_rule_name": db_row.get("root_rule_name"),
+            "waf_matched_variable": db_row.get("waf_matched_variable"),
+            "waf_payload_snippet": db_row.get("waf_payload_snippet"),
+            "inbound_score": db_row.get("inbound_score") or 0,
+            "inbound_threshold": 5,
+            "disruptive_action": db_row.get("disruptive_action") or "none",
+            "interrupt_phase": f"Phase {db_row.get('interrupt_phase')}" if db_row.get("interrupt_phase") else "None",
+            "audit_ref": db_row.get("raw_log_ref") or waf.get("source") or "Absent",
+            "app_received": f"{db_row.get('app_received')} (DB Verified)",
+            "oracle_target": db_row.get("family_id") or "PostgreSQL normalized_events",
+            "oracle_observation": db_row.get("oracle_observation") or "None",
+            "backend_effect": str(db_row.get("backend_effect")),
+            "reset_latency_s": "0.00",
+            "validity": db_row.get("validity") or "VALID",
+            "verdict": db_row.get("verdict") or "N/A",
+            "metric_cell": db_row.get("metric_cell") or "N/A",
+        }
+    else:
+        rc, out, _ = docker_exec(
+            "wb-event-db",
+            ["psql", "-U", "telemetry_user", "-d", "wafbench_events", "-t", "-A", "-c",
+             f"SELECT state, client_status, inbound_score, backend_effect, metric_cell, matched_rule_ids FROM normalized_events WHERE correlation_id='{cid}';"]
+        )
+        
+        parts = out.strip().split("|") if rc == 0 and out.strip() else []
+        state = parts[0] if len(parts) > 0 else "Unknown"
+        client_status = parts[1] if len(parts) > 1 else ("Found in WAF" if waf.get("found") else "Unknown")
+        score = parts[2] if len(parts) > 2 else (waf.get("anomaly_score") or 0)
+        effect = parts[3] if len(parts) > 3 else "False"
+        cell = parts[4] if len(parts) > 4 else "N/A"
+        rules = parts[5] if len(parts) > 5 else format_rule_list(waf.get("matched_rule_ids"))
 
-    evidence = {
-        "case_id": "QUERY-FORENSIC",
-        "run_id": f"ID-{cid[:8]}",
-        "correlation_id": cid,
-        "state": state,
-        "method": "Captured",
-        "endpoint": "/inspected",
-        "request_sha256": "Correlated from Audit Record",
-        "client_status": client_status,
-        "raw_payload": "Retrieved from Audit Log",
-        "waf_txn_id": waf.get("waf_http_code") or ("Found in audit.log" if waf.get("found") else "Absent (RelevantOnly)"),
-        "config_revision": "C0",
-        "matched_rule_ids": rules,
-        "inbound_score": score,
-        "inbound_threshold": 5,
-        "disruptive_action": "HTTP 403" if client_status == "403" else "None",
-        "interrupt_phase": "Phase 2" if client_status == "403" else "None",
-        "audit_ref": waf.get("source") or "Absent",
-        "app_received": f"{seen} (Ingress Verified)",
-        "oracle_target": "PostgreSQL normalized_events",
-        "oracle_observation": f"Database recording verified: effect={effect}",
-        "backend_effect": effect,
-        "reset_latency_s": "0.00",
-        "validity": "VALID",
-        "verdict": cell,
-        "metric_cell": cell,
-    }
+        evidence = {
+            "case_id": "QUERY-FORENSIC",
+            "run_id": f"ID-{cid[:8]}",
+            "correlation_id": cid,
+            "state": state,
+            "method": "Captured",
+            "endpoint": "/inspected",
+            "request_sha256": "Correlated from Audit Record",
+            "client_status": client_status,
+            "raw_payload": "Retrieved from Audit Log",
+            "waf_txn_id": waf.get("waf_http_code") or ("Found in audit.log" if waf.get("found") else "Absent (RelevantOnly)"),
+            "config_revision": "C0",
+            "matched_rule_ids": rules,
+            "inbound_score": score,
+            "inbound_threshold": 5,
+            "disruptive_action": "HTTP 403" if client_status == "403" else "None",
+            "interrupt_phase": "Phase 2" if client_status == "403" else "None",
+            "audit_ref": waf.get("source") or "Absent",
+            "app_received": f"{seen} (Ingress Verified)",
+            "oracle_target": "PostgreSQL normalized_events",
+            "oracle_observation": f"Database recording verified: effect={effect}",
+            "backend_effect": effect,
+            "reset_latency_s": "0.00",
+            "validity": "VALID",
+            "verdict": cell,
+            "metric_cell": cell,
+        }
 
     console.print()
     console.print(build_three_tier_inspector(evidence))
@@ -1357,7 +1385,7 @@ def inspect_forensic_evidence_direct(correlation_id: str):
     rc, out, _ = docker_exec(
         "wb-event-db",
         ["psql", "-U", "telemetry_user", "-d", "wafbench_events", "-t", "-A", "-c",
-         f"SELECT state, client_status, anomaly_score, backend_effect, metric_cell, matched_rules FROM normalized_events WHERE correlation_id='{correlation_id}';"]
+         f"SELECT state, client_status, inbound_score, backend_effect, metric_cell, matched_rule_ids FROM normalized_events WHERE correlation_id='{correlation_id}';"]
     )
     parts = out.strip().split("|") if rc == 0 and out.strip() else []
     evidence = {

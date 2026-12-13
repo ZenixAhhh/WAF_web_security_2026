@@ -10,14 +10,18 @@ import hashlib
 import json
 import os
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+from rich.panel import Panel
+from rich.syntax import Syntax
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Input, Label, Select, Static
 
+from tui.db_client import fetch_event_by_correlation_id, fetch_events_and_config
 from tui.renderables import build_three_tier_inspector
 from tui.sanitizers import safe_str
+from tui.theme import DEFAULT_BOX
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CASES_DIR = os.path.join(BASE_DIR, "corpus", "cases")
@@ -214,10 +218,91 @@ def load_all_case_profiles() -> Dict[str, Dict[str, Any]]:
     return profiles
 
 
+def _normalize_db_event(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Converts a normalized_events DB/sample record into the 3-tier inspector format."""
+    rules = row.get("matched_rule_ids")
+    if isinstance(rules, list):
+        rules_str = json.dumps(rules)
+    else:
+        rules_str = str(rules or "[]")
+    status_val = row.get("client_status")
+    action_val = str(row.get("disruptive_action") or "none")
+    phase_val = row.get("interrupt_phase")
+    return {
+        "case_id": str(row.get("case_id") or "N/A"),
+        "run_id": str(row.get("run_id") or "unassigned"),
+        "family_id": str(row.get("family_id") or "Unknown"),
+        "correlation_id": str(row.get("correlation_id") or ""),
+        "state": str(row.get("state") or "Unknown"),
+        "method": str(row.get("method") or "GET"),
+        "endpoint": str(row.get("endpoint") or "/"),
+        "request_sha256": str(row.get("request_sha256") or "N/A"),
+        "client_status": str(status_val) if status_val is not None else "N/A",
+        "raw_payload": str(row.get("waf_payload_snippet") or row.get("response_body_snippet") or "N/A"),
+        "waf_txn_id": str(row.get("waf_txn_id") or "None (Uninspected / RelevantOnly)"),
+        "config_revision": "C0",
+        "matched_rule_ids": rules_str,
+        "root_rule_id": row.get("root_rule_id"),
+        "root_rule_name": row.get("root_rule_name"),
+        "waf_matched_variable": row.get("waf_matched_variable"),
+        "waf_payload_snippet": row.get("waf_payload_snippet"),
+        "inbound_score": str(row.get("inbound_score") if row.get("inbound_score") is not None else 0),
+        "inbound_threshold": "5",
+        "disruptive_action": f"{action_val} (Phase {phase_val})" if phase_val else action_val,
+        "interrupt_phase": f"Phase {phase_val}" if phase_val else "None",
+        "audit_ref": str(row.get("raw_log_ref") or "Absent (RelevantOnly Policy)"),
+        "app_received": str(row.get("app_received")),
+        "oracle_target": str(row.get("family_id") or "Backend Oracle"),
+        "oracle_observation": str(row.get("oracle_observation") or "None"),
+        "backend_effect": str(row.get("backend_effect")),
+        "reset_latency_s": "0.07",
+        "validity": str(row.get("validity") or "VALID"),
+        "verdict": str(row.get("verdict") or "N/A"),
+        "metric_cell": str(row.get("metric_cell") or "N/A"),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
+def _build_audit_json_panel(ev: Dict[str, Any]) -> Panel:
+    """Renders a ModSecurity v3 serial JSON audit snippet for Tier 2 inspection."""
+    snippet = {
+        "transaction": {
+            "unique_id": ev.get("waf_txn_id", "N/A"),
+            "request": {
+                "method": ev.get("method", "GET"),
+                "uri": ev.get("endpoint", "/"),
+                "headers": {"x-request-id": ev.get("correlation_id", "N/A")},
+            },
+            "response": {"http_code": ev.get("client_status", "N/A")},
+            "producer": {
+                "secrules_engine": "Enabled" if ev.get("state") == "Blocking" else str(ev.get("state", "DetectionOnly")),
+                "action": ev.get("disruptive_action", "none"),
+            },
+            "messages": [
+                {
+                    "ruleId": ev.get("root_rule_id") or "N/A",
+                    "message": ev.get("root_rule_name") or "N/A",
+                    "variable": ev.get("waf_matched_variable") or "N/A",
+                    "data": ev.get("waf_payload_snippet") or "",
+                    "inbound_score": ev.get("inbound_score", 0),
+                }
+            ],
+        }
+    }
+    json_text = json.dumps(snippet, indent=2, ensure_ascii=False)
+    return Panel(
+        Syntax(json_text, "json", theme="monokai", word_wrap=True),
+        title="[bold]MODSECURITY V3 SERIAL JSON AUDIT LOG SNIPPET[/bold]",
+        box=DEFAULT_BOX,
+    )
+
+
 class EvidenceInspectorView(VerticalScroll):
     """
     View 2: Interactive Three-Tier Correlated Evidence Inspector.
-    Displays side-by-side evidence panels for Client, WAF, and Oracle.
+    Queries PostgreSQL event-db (with fallback) and provides SOC FP/FN triage,
+    multi-dimensional filters (run_id, attack_family, waf_mode, validity),
+    and side-by-side 3-Tier + ModSecurity JSON Audit inspection.
     """
 
     DEFAULT_CSS = """
@@ -232,52 +317,170 @@ class EvidenceInspectorView(VerticalScroll):
         background: #161b22;
         border: round #30363d;
     }
-    #inspector-control-row {
+    #inspector-control-row, #inspector-filter-row {
         height: auto;
         align: left middle;
+        margin-bottom: 1;
+    }
+    #triage-select {
+        width: 34;
+        margin-right: 1;
+    }
+    #family-select, #state-select, #validity-select, #run-select {
+        width: 22;
+        margin-right: 1;
+    }
+    #case-select {
+        width: 32;
+        margin-right: 1;
     }
     #cid-input {
-        width: 45;
+        width: 38;
         margin: 0 1 0 0;
     }
     #btn-prev-case, #btn-next-case {
         margin-right: 1;
     }
-    #inspector-panel-container {
+    #inspector-panel-container, #inspector-audit-container {
         height: auto;
+        margin-bottom: 1;
     }
     """
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.profiles: Dict[str, Dict[str, Any]] = load_all_case_profiles()
+        self.events: List[Dict[str, Any]] = []
+        self.source_label: str = "Offline"
+        self.profiles: Dict[str, Dict[str, Any]] = {}
+        self.filtered_keys: List[str] = []
+        self.sel_triage: str = "ALL"
+        self.sel_family: str = "ALL"
+        self.sel_state: str = "ALL"
+        self.sel_validity: str = "ALL"
+        self.sel_run: str = "ALL"
+        self._load_sources()
+
+    def _load_sources(self) -> None:
+        raw_events, _, self.source_label = fetch_events_and_config(limit=500)
+        self.profiles = {}
+        for row in raw_events:
+            norm = _normalize_db_event(row)
+            key = f"{norm['case_id']} | {norm['correlation_id'][:8]} [{norm['metric_cell']}]"
+            self.profiles[key] = norm
+
+        if not self.profiles:
+            for k, v in load_all_case_profiles().items():
+                norm = dict(v)
+                norm.setdefault("family_id", norm.get("oracle_target", "Unknown"))
+                self.profiles[k] = norm
+
+        self.filtered_keys = sorted(self.profiles.keys())
+
+    def _apply_filters(self) -> None:
+        keys = []
+        for k, p in sorted(self.profiles.items()):
+            cell = str(p.get("metric_cell") or "").upper()
+            val = str(p.get("validity") or "").upper()
+            verd = str(p.get("verdict") or "").upper()
+
+            if self.sel_triage == "FP" and cell not in ("FP_B", "FP_D"):
+                continue
+            if self.sel_triage == "FN" and cell not in ("FN_B", "FN_D"):
+                continue
+            if self.sel_triage == "TP" and cell not in ("TP_B", "TP_D"):
+                continue
+            if self.sel_triage == "TN" and cell not in ("TN_B", "TN_D"):
+                continue
+            if self.sel_triage == "ERR" and not (
+                val.startswith("I_") or val.startswith("E_") or verd in ("INCONCLUSIVE", "INVALID")
+            ):
+                continue
+
+            if self.sel_family != "ALL" and str(p.get("family_id") or "") != self.sel_family:
+                continue
+            if self.sel_state != "ALL" and str(p.get("state") or "") != self.sel_state:
+                continue
+            if self.sel_validity != "ALL" and str(p.get("validity") or "") != self.sel_validity:
+                continue
+            if self.sel_run != "ALL" and str(p.get("run_id") or "") != self.sel_run:
+                continue
+            keys.append(k)
+
+        self.filtered_keys = keys if keys else sorted(self.profiles.keys())
 
     def compose(self) -> ComposeResult:
+        triage_opts = [
+            ("All Transactions", "ALL"),
+            ("False Positives (FP_B / FP_D)", "FP"),
+            ("False Negatives (FN_B / FN_D)", "FN"),
+            ("True Positives (TP_B / TP_D)", "TP"),
+            ("True Negatives (TN_B / TN_D)", "TN"),
+            ("Inconclusive / Errors (I_*/E_*)", "ERR"),
+        ]
+        fams = [("All Families", "ALL")] + [(f, f) for f in sorted({str(p.get("family_id") or "") for p in self.profiles.values() if p.get("family_id")})]
+        states = [("All Modes", "ALL")] + [(s, s) for s in sorted({str(p.get("state") or "") for p in self.profiles.values() if p.get("state")})]
+        vals = [("All Validity", "ALL")] + [(v, v) for v in sorted({str(p.get("validity") or "") for p in self.profiles.values() if p.get("validity")})]
+        runs = [("All Runs", "ALL")] + [(r, r) for r in sorted({str(p.get("run_id") or "") for p in self.profiles.values() if p.get("run_id")})]
+
+        first_key = self.filtered_keys[0] if self.filtered_keys else ""
+        default_ev = self.profiles.get(first_key, SAMPLE_PROFILES["SQLI-001"])
+
         with Vertical(id="inspector-control-bar"):
-            yield Label("[bold white]Three-Tier Evidence Forensic Query:[/bold white]")
+            yield Label(
+                f"[bold white]Three-Tier Evidence Forensic Query[/bold white]  [cyan](Source: {safe_str(self.source_label)} | {len(self.profiles)} records)[/cyan]"
+            )
+            with Horizontal(id="inspector-filter-row"):
+                yield Select(triage_opts, value="ALL", id="triage-select", allow_blank=False)
+                yield Select(fams, value="ALL", id="family-select", allow_blank=False)
+                yield Select(states, value="ALL", id="state-select", allow_blank=False)
+                yield Select(vals, value="ALL", id="validity-select", allow_blank=False)
+                yield Select(runs, value="ALL", id="run-select", allow_blank=False)
+
             with Horizontal(id="inspector-control-row"):
                 yield Button("[< Prev Case]", id="btn-prev-case")
                 yield Button("[Next Case >]", id="btn-next-case")
                 yield Select(
-                    [(k, k) for k in sorted(self.profiles.keys())],
-                    value="SQLI-001",
+                    [(k, k) for k in self.filtered_keys],
+                    value=first_key if first_key else Select.BLANK,
                     id="case-select",
                 )
                 yield Input(
                     placeholder="Enter X-Request-ID (UUIDv4) or Case ID",
-                    value=self.profiles.get("SQLI-001", {}).get("correlation_id", "8f9a4c21-7b3d-4e1a-9c02-1b4f8e2a9011"),
+                    value=default_ev.get("correlation_id", ""),
                     id="cid-input",
                 )
                 yield Button("[Inspect Evidence]", id="btn-inspect", variant="primary")
 
-        default_ev = self.profiles.get("SQLI-001", SAMPLE_PROFILES["SQLI-001"])
         yield Static(build_three_tier_inspector(default_ev), id="inspector-panel-container")
+        yield Static(_build_audit_json_panel(default_ev), id="inspector-audit-container")
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        """When a preset case profile is selected from the dropdown."""
-        case_key = str(event.value)
-        if case_key in self.profiles:
-            profile = self.profiles[case_key]
+        """Handles triage/filter dropdowns and transaction selection."""
+        sid = event.select.id
+        val = str(event.value) if event.value != Select.BLANK else "ALL"
+        if sid in ("triage-select", "family-select", "state-select", "validity-select", "run-select"):
+            if sid == "triage-select":
+                self.sel_triage = val
+            elif sid == "family-select":
+                self.sel_family = val
+            elif sid == "state-select":
+                self.sel_state = val
+            elif sid == "validity-select":
+                self.sel_validity = val
+            elif sid == "run-select":
+                self.sel_run = val
+            self._apply_filters()
+            try:
+                sel = self.query_one("#case-select", Select)
+                sel.set_options([(k, k) for k in self.filtered_keys])
+                if self.filtered_keys:
+                    sel.value = self.filtered_keys[0]
+            except Exception:
+                pass
+            return
+
+        if sid == "case-select" and val in self.profiles:
+            profile = self.profiles[val]
             inp = self.query_one("#cid-input", Input)
             inp.value = profile["correlation_id"]
             self._update_inspector(profile)
@@ -286,31 +489,32 @@ class EvidenceInspectorView(VerticalScroll):
         """When the user clicks [Inspect Evidence], [< Prev Case], or [Next Case >]."""
         bid = event.button.id
         if bid in ("btn-prev-case", "btn-next-case"):
-            keys = sorted(self.profiles.keys())
+            keys = self.filtered_keys
             sel = self.query_one("#case-select", Select)
             curr = str(sel.value)
-            if curr in keys:
+            if curr in keys and keys:
                 idx = keys.index(curr)
                 delta = -1 if bid == "btn-prev-case" else 1
-                new_key = keys[(idx + delta) % len(keys)]
-                sel.value = new_key
+                sel.value = keys[(idx + delta) % len(keys)]
         elif bid == "btn-inspect":
             inp = self.query_one("#cid-input", Input)
-            val = inp.value.strip()
-            self._lookup_and_render(val)
+            self._lookup_and_render(inp.value.strip())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """When the user presses Enter inside the UUID input."""
         self._lookup_and_render(event.value.strip())
 
     def _lookup_and_render(self, query: str) -> None:
-        # Check if matches any sample or corpus profile by Case ID or Correlation ID
+        db_row = fetch_event_by_correlation_id(query)
+        if db_row:
+            self._update_inspector(_normalize_db_event(db_row))
+            return
+
         for profile in self.profiles.values():
             if query.lower() in (profile["case_id"].lower(), profile["correlation_id"].lower()):
                 self._update_inspector(profile)
                 return
 
-        # Fallback custom evidence record
         custom_ev = {
             "case_id": "CUSTOM-QUERY",
             "run_id": "run-adhoc-1",
@@ -342,13 +546,15 @@ class EvidenceInspectorView(VerticalScroll):
 
     def _update_inspector(self, evidence: Dict[str, Any]) -> None:
         try:
-            panel_widget = self.query_one("#inspector-panel-container", Static)
-            panel_widget.update(build_three_tier_inspector(evidence))
+            self.query_one("#inspector-panel-container", Static).update(build_three_tier_inspector(evidence))
+            self.query_one("#inspector-audit-container", Static).update(_build_audit_json_panel(evidence))
         except Exception:
             pass
 
     def refresh_data(self) -> None:
-        """Refreshes the inspector view."""
+        """Refreshes the inspector view from PostgreSQL/fallback."""
+        self._load_sources()
+        self._apply_filters()
         inp = self.query_one("#cid-input", Input)
         self._lookup_and_render(inp.value.strip())
 

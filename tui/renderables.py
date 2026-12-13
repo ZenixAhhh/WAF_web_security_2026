@@ -32,9 +32,11 @@ __all__ = [
     "build_three_tier_inspector",
     "build_metrics_summary_panel",
     "render_ascii_donut_chart",
+    "render_metric_gauge",
     "render_connected_ascii_chart",
     "render_family_bars",
     "build_run_history_panel",
+    "build_family_breakdown_table",
 ]
 
 
@@ -239,19 +241,28 @@ def build_three_tier_inspector(evidence: Dict[str, Any] | None = None) -> Panel:
     else:
         matched_rules_str = safe_str(matched_rules, "[]")
 
+    tier2_rows = [
+        ("WAF Txn ID", safe_str(evidence.get("waf_txn_id"), "None (Uninspected / RelevantOnly)")),
+        ("Config Rev", safe_str(evidence.get("config_revision"), "C0")),
+        ("Matched Rules", matched_rules_str),
+        (
+            "Inbound Score",
+            f"{safe_str(evidence.get('inbound_score'), '0')} (Threshold: {safe_str(evidence.get('inbound_threshold'), '5')})",
+        ),
+        ("Disruptive Act", safe_str(evidence.get("disruptive_action"), "None")),
+        ("Interrupt Phase", safe_str(evidence.get("interrupt_phase"), "None")),
+        ("Audit Ref", safe_str(evidence.get("audit_ref"), "Absent")),
+    ]
+    if evidence.get("root_rule_id"):
+        r_name = safe_str(evidence.get("root_rule_name"), "")
+        tier2_rows.append(("Root Rule", f"{safe_str(evidence.get('root_rule_id'))} {r_name}".strip()))
+    if evidence.get("waf_matched_variable"):
+        tier2_rows.append(("Matched Var", safe_str(evidence.get("waf_matched_variable"))))
+    if evidence.get("waf_payload_snippet"):
+        tier2_rows.append(("WAF Snippet", safe_str(evidence.get("waf_payload_snippet"))))
+
     tier2 = Panel(
-        _kv_table([
-            ("WAF Txn ID", safe_str(evidence.get("waf_txn_id"), "None (Uninspected / RelevantOnly)")),
-            ("Config Rev", safe_str(evidence.get("config_revision"), "C0")),
-            ("Matched Rules", matched_rules_str),
-            (
-                "Inbound Score",
-                f"{safe_str(evidence.get('inbound_score'), '0')} (Threshold: {safe_str(evidence.get('inbound_threshold'), '5')})",
-            ),
-            ("Disruptive Act", safe_str(evidence.get("disruptive_action"), "None")),
-            ("Interrupt Phase", safe_str(evidence.get("interrupt_phase"), "None")),
-            ("Audit Ref", safe_str(evidence.get("audit_ref"), "Absent")),
-        ]),
+        _kv_table(tier2_rows),
         title="[bold]TIER 2: WAF AUDIT TELEMETRY[/bold]",
         box=DEFAULT_BOX,
     )
@@ -920,6 +931,37 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
     return Panel(
         content,
         title="[bold]HISTORICAL EXECUTION RUNS & EMPIRICAL TELEMETRY GRAPHS[/bold]",
+        title_align="left",
+        box=DEFAULT_BOX,
+    )
+
+
+def build_family_breakdown_table(family_rows: List[Dict[str, Any]] | None = None) -> Panel:
+    """
+    Component 6: Per-Attack-Family Metrics Distribution (SQLi, XSS, Path Traversal, SSRF).
+    Displays DR, BR, FPR_D, and FPR_B computed strictly over VALID contract records.
+    """
+    t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
+    t.add_column("Vulnerability Family", style="bold cyan")
+    t.add_column("Valid Probes", justify="right")
+    t.add_column("Detection Rate (DR)", justify="right", style="green")
+    t.add_column("Blocking Rate (BR)", justify="right", style="bold green")
+    t.add_column("Detection FPR (FPR_D)", justify="right", style="yellow")
+    t.add_column("Blocking FPR (FPR_B)", justify="right", style="red")
+
+    for row in (family_rows or []):
+        t.add_row(
+            safe_str(row.get("family")),
+            safe_str(row.get("tested"), "0"),
+            safe_str(row.get("dr"), "N/A"),
+            safe_str(row.get("br"), "N/A"),
+            safe_str(row.get("fpr_d"), "N/A"),
+            safe_str(row.get("fpr_b"), "N/A"),
+        )
+
+    return Panel(
+        t,
+        title="[bold]PER-ATTACK FAMILY DISTRIBUTION (SQLi / XSS / Path Traversal / SSRF)[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )

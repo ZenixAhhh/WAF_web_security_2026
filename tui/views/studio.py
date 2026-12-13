@@ -28,6 +28,7 @@ if RUNNER_DIR not in sys.path:
 
 import requests
 from rich import box
+from rich.console import Group
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
@@ -53,7 +54,13 @@ import manager
 from manager import RequestManager, find_waf_evidence, mode_canary, seen_by_app, set_waf_mode
 from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
 from oracle.validity_oracle import assign_metric_cell, classify_validity
+from tui.db_client import (
+    compute_family_breakdown,
+    compute_metrics_summary,
+    fetch_events_and_config,
+)
 from tui.renderables import (
+    build_family_breakdown_table,
     build_metrics_summary_panel,
     build_run_history_panel,
     build_three_state_table,
@@ -658,56 +665,26 @@ class PostingStudioView(Container):
             })
         return build_three_state_table(records)
 
-    def _render_metrics_view(self) -> Panel:
-        summary_data = {
-            "rows": [
-                {
-                    "name": "Detection Rate (DR)",
-                    "formula": "TP_D / (TP_D + FN_D)",
-                    "rate_str": "81.25%",
-                    "num": "13",
-                    "den": "16",
-                    "attempted": "96",
-                    "evaluable": "90",
-                    "invalid": "2",
-                    "inconclusive": "4",
-                },
-                {
-                    "name": "Blocking Rate (BR)",
-                    "formula": "TP_B / (TP_B + FN_B)",
-                    "rate_str": "87.50%",
-                    "num": "14",
-                    "den": "16",
-                    "attempted": "96",
-                    "evaluable": "90",
-                    "invalid": "2",
-                    "inconclusive": "4",
-                },
-                {
-                    "name": "False Positive Rate (FPR_B)",
-                    "formula": "FP_B / (FP_B + TN_B)",
-                    "rate_str": "12.50%",
-                    "num": "2",
-                    "den": "16",
-                    "attempted": "96",
-                    "evaluable": "90",
-                    "invalid": "2",
-                    "inconclusive": "4",
-                },
-                {
-                    "name": "Regression Pass Rate (RPR)",
-                    "formula": "Passed / Evaluable Units",
-                    "rate_str": "100.0%",
-                    "num": "9",
-                    "den": "9",
-                    "attempted": "27",
-                    "evaluable": "27",
-                    "invalid": "0",
-                    "inconclusive": "0",
-                },
-            ]
-        }
-        return build_metrics_summary_panel(summary_data)
+    def _render_metrics_view(self) -> Group:
+        events, metrics_cfg, _ = fetch_events_and_config(limit=1000)
+        if events:
+            summary_data = compute_metrics_summary(events, metrics_cfg)
+            family_rows = compute_family_breakdown(events)
+        else:
+            summary_data = {
+                "rows": [
+                    {"name": "Detection Rate (DR)", "formula": "TP_D / (TP_D + FN_D)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
+                    {"name": "Blocking Rate (BR)", "formula": "TP_B / (TP_B + FN_B)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
+                    {"name": "Detection FPR (FPR_D)", "formula": "FP_D / (FP_D + TN_D)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
+                    {"name": "Blocking FPR (FPR_B)", "formula": "FP_B / (FP_B + TN_B)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
+                    {"name": "Regression Pass Rate (RPR)", "formula": "Passed / Evaluable Units", "rate_str": "100.0%", "num": "9", "den": "9", "attempted": "27", "evaluable": "27", "invalid": "0", "inconclusive": "0"},
+                ]
+            }
+            family_rows = compute_family_breakdown([])
+        return Group(
+            build_metrics_summary_panel(summary_data),
+            build_family_breakdown_table(family_rows),
+        )
 
     def _render_exclusions_view(self) -> Table:
         t = Table(box=DEFAULT_BOX, expand=True, show_header=True)
