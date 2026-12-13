@@ -14,7 +14,6 @@ router.get('/file', (req, res) => {
   }
 
   const filename = Array.isArray(rawFilename) ? rawFilename[0] : String(rawFilename);
-
   // VULNERABLE: path.join without sanitization allows directory traversal (CWE-22)
   // Ensure robust path resolution regardless of working directory
   const baseDirectory = fs.existsSync(path.resolve(__dirname, '../../public/downloads'))
@@ -26,7 +25,6 @@ router.get('/file', (req, res) => {
     ? filename.replace(/\.\.\.\.\/\//g, '../')
     : filename;
   const filePath = path.join(baseDirectory, targetPath);
-
   fs.readFile(filePath, (err, data) => {
     if (err) {
       return res.status(404).json({

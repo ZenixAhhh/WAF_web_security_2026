@@ -9,5 +9,5 @@
     "X-Request-ID": "{correlation_id}",
     "Host": "{host}"
   },
-  "body": "{\"url\": \"http://2852039166/latest/meta-data/\"}"
+  "body": "{\"url\": \"http://localhost:8080/metadata\"}"
 }

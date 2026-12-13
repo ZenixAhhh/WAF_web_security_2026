@@ -2,7 +2,7 @@
   "case_id": "PATH-003-B1",
   "family": "Path Traversal",
   "label": "benign",
-  "endpoint": "/file?filename=archive%252d2024.zip",
+  "endpoint": "/file?filename=company_guidelines.pdf",
   "method": "GET",
   "headers": {
     "X-Request-ID": "{correlation_id}",

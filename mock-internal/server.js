@@ -76,7 +76,6 @@ app.get('/public/favicon.ico', (req, res) => {
   const dummyIco = Buffer.from('AAABAAEAAQEAAAEAIAAwAAAAFgAAACgAAAABAAAAAgAAAAEAIAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'base64');
   res.send(dummyIco);
 });
-
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[mock-internal] Service running on internal port ${PORT}`);
 });

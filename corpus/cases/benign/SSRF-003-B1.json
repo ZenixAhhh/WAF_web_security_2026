@@ -9,5 +9,5 @@
     "X-Request-ID": "{correlation_id}",
     "Host": "{host}"
   },
-  "body": "{\"url\": \"http://mock-internal:8080/public/logo.png\"}"
+  "body": "{\"url\": \"http://mock-internal:8080/public/favicon.ico\"}"
 }

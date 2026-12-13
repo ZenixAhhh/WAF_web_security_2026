@@ -1,6 +1,6 @@
 {
   "case_id": "BENIGN-MATH-01",
-  "family": "XSS Reflected",
+  "family": "Reflected XSS",
   "label": "edge",
   "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
   "method": "GET",

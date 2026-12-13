@@ -9,5 +9,5 @@
     "X-Request-ID": "{correlation_id}",
     "Host": "{host}"
   },
-  "body": "{\"username\": \"admin_guest\", \"password\": \"x\"}"
+  "body": "{\"username\": \"admin\", \"password\": \"admin_pass_2024!\"}"
 }

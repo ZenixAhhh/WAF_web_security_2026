@@ -9,5 +9,5 @@
     "X-Request-ID": "{correlation_id}",
     "Host": "{host}"
   },
-  "body": "{\"username\": \"admin'/**/OR/**/1=1/**/-- \", \"password\": \"x\"}"
+  "body": "{\"username\": \"' OR 1=1-- \", \"password\": \"x\"}"
 }
