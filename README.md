@@ -1,144 +1,81 @@
 # WAFBench: A Reproducible Evaluation Framework for Web Application Firewalls
 
-**WAFBench** is an automated, self-hosted, and reproducible laboratory for the empirical evaluation of Web Application Firewalls (**Nginx 1.26 + ModSecurity v3 + OWASP Core Rule Set v4.0.0**).
+> **A Lightweight Module for Web Application Firewall (WAF) Testing of OWASP Vulnerabilities**  
+> *Auditable, repeatable, and ground-truth empirical evaluation of Nginx 1.26, ModSecurity v3, and OWASP Core Rule Set v4.0.0.*
+
+![WAFBench Laboratory Architecture and Telemetry Pipeline](screenshots/wafbench_architecture.png)
 
 ---
 
-## Architectural Overview
+## Overview & Core Methodology
 
-- **`gateway/`**: Ingress Reverse Proxy powered by Nginx 1.26 + ModSecurity v3 + OWASP Core Rule Set (CRS v4.0.0). Serial JSON audit logging to `/var/log/modsec/audit.log`.
-- **`app/`**: Vulnerable target web application (Node.js 20 / Express) exposing four deterministic test endpoints: SQLi (`/login`), Reflected XSS (`/search`), Path Traversal (`/file`), and SSRF (`/fetch`).
-- **`mock-internal/`**: Private internal HTTP responder for SSRF testing (`/metadata` sensitive endpoint; `/public/avatar.png` benign asset).
-- **`corpus/`**: Standardized test corpus (malicious probes strictly paired with benign/edge cases) and validation scripts.
-- **`telemetry/`**: Asynchronous ingestion pipeline tailing ModSecurity audit logs, normalizing to ECS-lite format, and recording to PostgreSQL `event-db`.
-- **`dashboard/`**: Streamlit Analytics Dashboard (:8501) visualizing Detection Rate (DR), Blocking Rate (BR), False Positive Rates (FPR), and 3-tier raw evidence.
-- **`runner/`**: Automated CLI test harness orchestrating 3-state evaluation (`Direct-to-App`, `DetectionOnly`, `Blocking`) with independent application oracles.
+A Web Application Firewall (WAF) inspects HTTP traffic to detect or intercept attacks. However, an HTTP `403` status code or rule match alone cannot prove mitigation—the denial may originate from the application, or backend harm may already have occurred. **WAFBench** eliminates this *"HTTP 403 Fallacy"* through:
 
----
-
-## Subsystem Details: Telemetry, Database & Evaluation Dashboard
-
-### Telemetry Pipeline & Database (`telemetry/`)
-- **`telemetry/schema.sql`**: Relational schema provisioning for PostgreSQL 16 `event-db`:
-  - `normalized_events` (Table 4.3): Stores cross-tier data across Client probes, WAF telemetry, and Backend Oracle results. Includes a `UNIQUE` constraint on `correlation_id` enabling atomic `UPSERT` (`ON CONFLICT DO UPDATE`) to eliminate ingestion race conditions. Includes forensic drawer attributes (`waf_payload_snippet`, `waf_matched_variable`, `root_rule_id`, `root_rule_name`, `raw_log_ref`, `oracle_observation`).
-  - `evaluation_metrics` (Table 4.6): Aggregated batch metrics storage for Detection Rate (DR), Blocking Rate (BR), Detection FPR, Blocking FPR, and Regression Pass Rate (RPR).
-  - B-Tree indexes on query keys (`correlation_id`, `batch_id`, `run_id`, `case_id`, `state`, `verdict`, `metric_cell`).
-- **`telemetry/db.py`**: Resilient PostgreSQL connector, schema manager, and data access layer:
-  - Guarded `psycopg2` driver import with graceful fallback for host machines without local PostgreSQL drivers.
-  - CRUD operations: `init_db()`, `upsert_client_event()`, `update_waf_telemetry()`, `update_verdict()`, and `get_recent_events()`.
-  - CLI capabilities: `--schema` prints Table 4.3 and 4.6 specifications; `--demo` executes an in-memory SQLite simulation of the full 3-tier data lifecycle without requiring Docker.
-- **`telemetry/log_parser.py`**: Native ModSecurity v3 serial JSON audit log parser converting raw logs to ECS-lite normalized events:
-  - Extracts `correlation_id` from incoming `X-Request-ID` headers.
-  - Distinguishes root attack rules (e.g., SQLi `942100`) from CRS scoring meta-rules (`949110`).
-  - Extracts anomaly scores, disruptive actions (`block` vs. `allow`), matched variables, and payload snippets.
-  - Computes `raw_log_ref` (SHA-256 cryptographic digest of the raw log entry) for forensic integrity.
-  - Built-in test suite verifying SQLi, benign, and malformed JSON parsing resilience.
-- **`telemetry/worker.py`**: Asynchronous background daemon:
-  - Continuously monitors `/var/log/modsec/audit.log` from the read-only volume (`:ro`) with file rotation/truncation detection.
-  - Invokes `log_parser.py` and ingests records directly into PostgreSQL via `db.update_waf_telemetry()`.
-  - Built-in `--demo` mode simulating live ModSecurity traffic and real-time database ingestion directly in the terminal.
-- **`telemetry/correlation.py`**: 3-tier scientific correlation engine linking Client Observation, WAF Telemetry, and Backend Application Oracle:
-  - Mode-specific evaluation logic for `Direct-to-App`, `DetectionOnly`, and `Blocking` states.
-  - Solves the HTTP Status Fallacy: detects HTTP 403 responses lacking WAF audit records, classifying them as `I_UNATTRIBUTED` / `INCONCLUSIVE` and strictly excluding them from Blocking Rate (BR) denominators.
-  - Computes batch benchmark metrics conforming to Table 4.6 (DR, BR, Detection FPR, Blocking FPR).
-  - Built-in automated test suite covering 9 distinct verification scenarios.
-
-### Evaluation Dashboard (`dashboard/`)
-- **`dashboard/app.py`**: Multi-page Streamlit analytics console (`:8501`):
-  - Dual-mode data source: connects to PostgreSQL `event-db` live stream with automatic fallback to `sample_events.json` (Demo Mode) when offline.
-  - Academic evaluation header with run metadata badges (CRS baseline, anomaly threshold, active evaluation mode).
-  - High-level KPI metric cards (Total Probes, Evaluable vs. Inconclusive, Perimeter Denials, WAF Blocks, Empirical Blocking Rate).
-  - Multi-dimensional case filtering (Target Endpoint, Threat Class, Disruptive Action, HTTP Status, CRS Rule ID).
-  - Side-by-side layout: Normalized Event Stream table paired with a 3-tier forensic inspection drawer (Client Observation, WAF Evidence, Backend Oracle).
-- **`dashboard/styles.py`**: Styling layer enforcing an academic visual hierarchy:
-  - Constrains sidebar to a sleek 200px rail with hidden collapse button to keep navigation anchored.
-  - Enforces a high-contrast Light Theme palette (`#ffffff`, `#f8f9fa`, `#dadce0`, `#202124`, `#1a73e8`) for reliability across displays.
-  - Configures top-right `#MainMenu` controls for developer operations (Rerun, Settings, Screencast recording, Clear cache).
-- **`dashboard/sample_events.json`**: Offline fixture containing 10 representative Table 4.3 test records (SQLi, XSS, RCE, Path Traversal, Benign, False Alarms, Bypasses, and Unattributed Perimeters).
-- **`dashboard/pages/`**: Specialized multi-page views:
-  - **`1_Overview.py`**: Quantitative benchmarks (DR, BR, Detection FPR, Blocking FPR), dual confusion matrices (Blocking & DetectionOnly), and validity breakdown.
-  - **`2_Case_Explorer.py`**: Multi-dimensional filtering and drill-down across test cases, execution states, and verdicts.
-  - **`3_Evidence_Viewer.py`**: Raw artifact inspector comparing Client probe data, WAF audit evidence with SHA-256 fingerprint, and Backend Oracle mutations.
-  - **`4_Live_Demo.py`**: Interactive sandbox dispatching live HTTP payloads with custom `X-Request-ID` headers to `:8080` with latency measurement.
+1. **Three-Tier Correlated Evidence (`X-Request-ID` / UUIDv4)**:
+   - **Tier 1 (Client HTTP Capture):** Status code, round-trip latency, and `request_sha256`.
+   - **Tier 2 (WAF Telemetry):** ModSecurity v3 serial JSON audit log (`matched_rule_ids`, `root_rule_id`, `inbound_score`, `disruptive_action`, `waf_matched_variable`, `waf_payload_snippet`).
+   - **Tier 3 (Application & Mock Oracles):** Independent PostgreSQL `sessions` inspection (`POST /login` SQLi), unescaped HTML reflection (`GET /search` XSS), container-local `/etc/passwd` disclosure (`GET /file` Path Traversal), and private mock access logs (`POST /fetch` SSRF).
+2. **Three-State Differential Evaluation**:
+   - **State 1 — `Direct-to-App (:8001)`:** Loopback-only bypass confirming the vulnerability genuinely triggers backend harm (**Baseline Gate**).
+   - **State 2 — `DetectionOnly (:8080)`:** Measures Detection Rate (`DR`) and `FPR_D` (`SecRuleEngine DetectionOnly`, PL1, Inbound Threshold `5`).
+   - **State 3 — `Blocking (:8080)`:** Measures attributable Blocking Rate (`BR`), `FPR_B`, and Holdout `RPR` (`SecRuleEngine On`), classifying failed preconditions as `Invalid (E_*)` and unattributed/conflicting runs as `Inconclusive (I_*)`.
 
 ---
 
-## Terminal Verification Commands
+## Architectural Layout
 
-Verify each telemetry, database, and dashboard component locally or inside containers:
-
-### 1. Telemetry & Database Verification
-```bash
-# View Table 4.3 and 4.6 relational schema definitions:
-python3 telemetry/db.py --schema
-# (Windows: py telemetry/db.py --schema)
-
-# Run in-memory SQLite 3-tier lifecycle simulation:
-python3 telemetry/db.py --demo
-# (Windows: py telemetry/db.py --demo)
-
-# Run ModSecurity JSON log parser automated test suite:
-python3 telemetry/log_parser.py
-# (Windows: py telemetry/log_parser.py)
-
-# Run telemetry worker streaming simulation:
-python3 telemetry/worker.py --demo
-# (Windows: py telemetry/worker.py --demo)
-
-# Run 3-tier cross-correlation engine test suite (9 scenarios):
-python3 telemetry/correlation.py
-# (Windows: py telemetry/correlation.py)
-```
-
-### 2. Standalone Subsystem Container Launch
-To start only the telemetry database, ingestion worker, and Streamlit dashboard:
-```bash
-docker compose up -d --build event-db dashboard telemetry-worker
-```
-- Access the Streamlit Dashboard at: `http://localhost:8501`
-- PostgreSQL `event-db` is accessible at: `localhost:5432` (User: `wafbench`, DB: `wafbench_events`)
+- **`gateway/`**: Nginx + ModSecurity v3 + OWASP CRS v4.0.0 reverse proxy (`:8080`), JSON body parser (`id:1000005`), custom SSRF rule (`id:1000001`), and surgical C1 exclusions ([exclusions_c1.conf](gateway/modsec/rules/exclusions_c1.conf)).
+- **`app/`**: Node.js 20 / Express vulnerable target (`127.0.0.1:8001`) with deterministic Fixture `F1` (`users`, `articles`, `sessions`) and sub-5-second `POST /health/reset` (forbidden on `:8080`).
+- **`mock-internal/`**: Private mock HTTP target (`:8080` internal) serving sensitive `/metadata` and permitted `/public/*` assets for SSRF isolation.
+- **`corpus/`**: **232 validated test cases** (`104 malicious`, `104 benign`, `24 edge`; `223 main + 9 holdout`) with generator, validator, and statistics scripts.
+- **`telemetry/`**: Durable byte-offset audit ingestion worker (`worker.py`), ECS-lite parser (`log_parser.py`), 3-tier correlation engine (`correlation.py`), and PostgreSQL schema (`schema.sql`).
+- **`runner/`**: Automated 3-state replay driver (`test.py`), family-specific oracles (`oracle/`), Wilson 95% CI + latency percentile + Comparable Benchmark reporter (`report.py`), and Event-DB sync (`sync.py`).
+- **`dashboard/` & `tui/` (`cli.py` / `./wafbench`)**: Dual-interface Stage 5 SOC analytics: full-screen Posting-style Textual TUI (`./wafbench --tui`), concurrent attack burst simulator (`./wafbench burst`), and Streamlit Web Dashboard (`:8501`) with dynamic cumulative curves (`DR(t)`, `BR(t)`, `FPR(t)`), 4-family breakdown, and quick `FP`/`FN` triage.
 
 ---
 
-## Quick-Start Deployment Guide
+## Measured Empirical Benchmark Results (232 Cases, C0 vs. C1)
 
-### 1. Prerequisites
-- Docker Engine & Docker Compose plugin (`docker compose`).
-- Recommended Environment: Linux (Ubuntu/Debian) or dedicated VM (2 vCPU, 4–6 GB RAM, 25+ GB SSD).
+Full experimental results are documented in [EMPIRICAL_BENCHMARK_REPORT.md](EMPIRICAL_BENCHMARK_REPORT.md) (executed live against ModSecurity v3.0.16 + OWASP CRS v4.0.0 + Express + PostgreSQL + Mock).
 
-Create your environment configuration from the template:
+| Configuration | Attempted / Valid | `DR` (CI95) | `BR` (CI95) | `FPR_D` | `FPR_B` | Holdout `RPR` | Latency `p50` (Direct / Block) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Baseline C0** (`run_baseline_c0_232`) | `2,088` (`1,392` WAF valid, `0` invalid/inconcl) | **96.15%** (`300/312`) | **96.15%** (`300/312`) | **1.56%** (`6/384`) | **1.56%** (`6/384`) | **100.0%** (`54/54`) | `1.50 ms` / `2.51 ms` |
+| **Tuned C1** (`run_tuned_c1_232`) | `2,088` (`1,392` WAF valid, `0` invalid/inconcl) | **96.15%** (`300/312`) | **96.15%** (`300/312`) | **0.00%** (`0/384`) | **0.00%** (`0/384`) | **100.0%** (`54/54`) | `1.38 ms` / `2.44 ms` |
+| **`N=10` Scaling** (`run_scaling_n10_35`) | `1,050` txns (`35` cases x `10` reps in **27.09s**) | **91.67%** (`110/120`) | **91.67%** (`110/120`) | **8.70%** (`20/230`) | **8.70%** (`20/230`) | **100.0%** (`80/80`) | `1.29 ms` / `2.53 ms` |
+
+---
+
+## Quick-Start Deployment & Usage
+
+### 1. Docker Compose Laboratory (7 Containers)
 ```bash
 cp .env.example .env
+make up                # Launch all 7 containers
+make status            # Verify healthchecks
+make mode-detection    # Switch WAF to DetectionOnly
+make mode-blocking     # Switch WAF to Blocking (On)
+make reset             # Fast Fixture F1 reset (<= 5s)
+```
+- **WAF Ingress:** `http://localhost:8080` (`app.wafbench.local`)
+- **Direct Baseline (Loopback):** `http://127.0.0.1:8001`
+- **Streamlit Analytics Dashboard:** `http://localhost:8501` (`dashboard.wafbench.local`)
+
+### 2. Corpus Validation & Automated 3-State Runner
+```bash
+python3 corpus/script/validator.py
+python3 corpus/script/stats.py
+python3 runner/test.py --profile c0_baseline --reps 3 --output-prefix c0_baseline_232
+python3 runner/test.py --profile c1_tuned --reps 3 --output-prefix c1_tuned_232
+python3 runner/report.py --from-csv runner/results/c0_baseline_232.csv --out-dir runner/results/c0_report
 ```
 
-### 2. Launch the Entire Laboratory
+### 3. Interactive TUI, Concurrent Burst & Offline Unit Verification
 ```bash
-make up
-# or: docker compose up -d --build
-```
-
-### 3. Verify System & Health Status
-```bash
-make status
-```
-- **WAF Ingress Route**: `http://localhost:8080`
-- **Direct Baseline (Loopback Bypass)**: `http://127.0.0.1:8001`
-- **Streamlit Analytics Dashboard**: `http://localhost:8501`
-
-### 4. Switch WAF Operating Profiles
-```bash
-make mode-detection   # Switches ModSecurity to DetectionOnly and reloads Nginx
-make mode-blocking    # Switches ModSecurity to Blocking (On) and reloads Nginx
-```
-
-### 5. Trigger Fast Fixture Reset
-```bash
-make reset
-# Truncates sessions/articles and re-seeds Fixture F1 in <= 5 seconds
-```
-
-### 6. Execute Test Runner Suite
-```bash
-make test
-# Runs 3-state evaluation with 3 repetitions per case and exports CSV results
+./wafbench                      # Launch Posting-style Textual TUI
+./wafbench burst -c 10 -n 50    # Concurrent attack burst simulator
+./wafbench --tui --test-run     # Headless TUI verification
+python3 telemetry/log_parser.py
+python3 telemetry/correlation.py
+pytest tests/test_tui_quality.py
 ```

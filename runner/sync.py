@@ -164,6 +164,25 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_
         try:
             with conn.cursor() as cur:
                 execute_batch(cur, upsert_sql, rows_data, page_size=200)
+                cur.execute(
+                    """
+                    UPDATE normalized_events ne
+                    SET
+                        waf_txn_id = COALESCE(ne.waf_txn_id, wae.waf_txn_id),
+                        root_rule_id = COALESCE(ne.root_rule_id, NULLIF(wae.parsed->>'root_rule_id', '')::int),
+                        root_rule_name = COALESCE(ne.root_rule_name, NULLIF(wae.parsed->>'root_rule_name', '')),
+                        waf_matched_variable = COALESCE(ne.waf_matched_variable, NULLIF(wae.parsed->>'waf_matched_variable', '')),
+                        waf_payload_snippet = COALESCE(ne.waf_payload_snippet, NULLIF(wae.parsed->>'waf_payload_snippet', '')),
+                        raw_log_ref = COALESCE(ne.raw_log_ref, NULLIF(wae.parsed->>'raw_log_ref', '')),
+                        waf_engine_mode = COALESCE(ne.waf_engine_mode, NULLIF(wae.parsed->>'waf_engine_mode', '')),
+                        interrupt_phase = COALESCE(ne.interrupt_phase, NULLIF(wae.parsed->>'interrupt_phase', '')::int),
+                        correlated_at = COALESCE(ne.correlated_at, CURRENT_TIMESTAMP)
+                    FROM waf_audit_events wae
+                    WHERE ne.correlation_id = wae.correlation_id
+                      AND ne.batch_id = %s;
+                    """,
+                    (str(df.iloc[0].get("batch_id")),),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -171,6 +190,8 @@ def sync_csv_to_event_db(csv_file: str, config_revision: str = "C0", regression_
         records = df.to_dict(orient="records")
         metrics = calculate_metrics(records)
         batch_id = str(records[0].get("batch_id") or "manual_batch")
+        if config_revision == "C0" and str(records[0].get("profile", "")).lower() == "c1_tuned":
+            config_revision = "C1"
         save_metrics_to_db(
             metrics,
             batch_id=batch_id,

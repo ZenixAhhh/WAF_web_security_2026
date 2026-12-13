@@ -338,7 +338,12 @@ def find_waf_evidence(
         }
 
     source = source or resolve_audit_source()
-    adaptive_timeout = 0.2 if is_benign else min(timeout, 0.45)
+    if source == "local_file":
+        adaptive_timeout = 0.04 if is_benign else min(timeout, 0.20)
+        sleep_step = 0.015
+    else:
+        adaptive_timeout = 0.2 if is_benign else min(timeout, 0.45)
+        sleep_step = 0.05
     deadline = time.time() + adaptive_timeout
     tx = None
     while True:
@@ -348,7 +353,7 @@ def find_waf_evidence(
                 break
         if tx or time.time() >= deadline:
             break
-        time.sleep(0.05)
+        time.sleep(sleep_step)
 
     if not tx:
         return {
