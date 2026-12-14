@@ -28,7 +28,8 @@ runner/results/*.csv
 telemetry/temp/
 .pytest_cache/
 
-# Private local project tracking
+# Private local project tracking & Markdown docs (Local only - do not commit)
+*.md
 PROJECT_TRACKING.md
 
 # AI Agent configuration, skills & memory (Local only - do not commit)
