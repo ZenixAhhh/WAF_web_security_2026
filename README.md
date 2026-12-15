@@ -3,6 +3,8 @@
 > **A Lightweight Module for Web Application Firewall (WAF) Testing of OWASP Vulnerabilities**  
 > *Auditable, repeatable, and ground-truth empirical evaluation of Nginx 1.26, ModSecurity v3, and OWASP Core Rule Set v4.0.0.*
 
+![WAFBench Laboratory Architecture and Telemetry Pipeline](screenshots/wafbench_architecture.png)
+
 ---
 
 ## Overview & Core Methodology
