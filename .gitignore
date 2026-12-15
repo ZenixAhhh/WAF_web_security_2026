@@ -30,6 +30,7 @@ telemetry/temp/
 
 # Private local project tracking, Markdown docs & screenshots (Local only - do not commit)
 *.md
+!README.md
 *.png
 screenshots/
 PROJECT_TRACKING.md
