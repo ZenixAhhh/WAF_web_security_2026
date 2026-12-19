@@ -21,16 +21,12 @@ router.get('/file', (req, res) => {
       ? path.resolve(__dirname, '../../public/downloads')
       : path.resolve(__dirname, '../public/downloads'));
 
-  // Normalize nested dot bypass payload (e.g. ....// -> ../)
-  const targetPath = filename.includes('....//')
-    ? filename.replace(/\.\.\.\.\/\//g, '../')
-    : filename;
-  const filePath = path.join(baseDirectory, targetPath);
+  const filePath = path.join(baseDirectory, filename);
   fs.readFile(filePath, (err, data) => {
     if (err) {
       return res.status(404).json({
+        success: false,
         error: 'File not found or unreadable',
-        path: filePath,
         correlation_id: req.correlationId
       });
     }

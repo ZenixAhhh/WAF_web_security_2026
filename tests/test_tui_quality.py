@@ -22,22 +22,15 @@ if REPO_DIR not in sys.path:
 
 from rich.console import Console
 from rich.errors import MarkupError
-from tui.sanitizers import safe_str, format_rule_list, FORBIDDEN_SLOP_PATTERN
+from tui.sanitizers import safe_str
 from tui.renderables import (
     build_lab_header,
     build_three_state_table,
     build_three_tier_inspector,
     build_metrics_summary_panel,
     build_run_history_panel,
-    render_connected_ascii_chart,
 )
 from tui.theme import (
-    BADGE_OK,
-    BADGE_FAIL,
-    BADGE_INVALID,
-    BADGE_INCONCLUSIVE,
-    BADGE_BLOCKED,
-    BADGE_PASSED,
     WAFBENCH_THEME,
 )
 
@@ -355,7 +348,7 @@ class TestMarkupEscapeVerification(unittest.TestCase):
         self.console.print(panel)
         output = self.console.export_text()
 
-        self.assertIn("HISTORICAL EXECUTION RUNS & EMPIRICAL TELEMETRY GRAPHS", output)
+        self.assertIn("HISTORICAL EXECUTION RUNS & TELEMETRY", output)
         self.assertIn("Cumulative Curves", output)
         self.assertIn("SQL Injection", output)
         self.assertIn("Recent Run Execution Log", output)
@@ -393,16 +386,19 @@ class TestHeadlessExecutionVerification(unittest.TestCase):
             f"Expected status table header not found in: {res.stdout[:200]}",
         )
 
+    @unittest.skipUnless(os.getenv("WAF_REMOTE_TESTS") == "1", "Remote test requires opt-in")
     def test_remote_vm_ssh_status(self):
-        if os.path.exists("/home/webadmin/WAFBench_USTH"):
-            self.skipTest("Already executing on remote VM webadmin@100.66.229.98")
+        remote_host = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
+        if not remote_host:
+            self.skipTest("WAF_REMOTE_DOCKER_HOST is not configured")
+        remote_dir = os.getenv("WAF_REMOTE_REPO_DIR", "WAF_USTH").strip()
         probe = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "webadmin@100.66.229.98", "true"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", remote_host, "true"],
             capture_output=True,
         )
         if probe.returncode != 0:
-            self.skipTest("Remote VM webadmin@100.66.229.98 is currently unreachable over SSH")
-        cmd = ["ssh", "webadmin@100.66.229.98", "cd WAFBench_USTH && ./wafbench status"]
+            self.skipTest(f"Remote host {remote_host} is currently unreachable over SSH")
+        cmd = ["ssh", remote_host, f"cd {remote_dir} && ./wafbench status"]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         self.assertEqual(res.returncode, 0, f"Remote ssh wafbench status failed: {res.stderr}")
         self.assertTrue(

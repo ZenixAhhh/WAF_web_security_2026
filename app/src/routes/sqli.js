@@ -38,7 +38,6 @@ router.post('/login', async (req, res) => {
         message: 'Authentication successful',
         user: { username: user.username, role: user.role },
         session_token: sessionToken,
-        hmac_token: sessionToken,
         correlation_id: req.correlationId
       });
     } else {
@@ -60,8 +59,7 @@ router.post('/login', async (req, res) => {
     }
     return res.status(500).json({
       success: false,
-      error: 'Database error',
-      details: err.message,
+      error: 'Database query execution failed',
       correlation_id: req.correlationId
     });
   }

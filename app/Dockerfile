@@ -1,18 +1,20 @@
 # app/Dockerfile
-# Dockerfile for Vulnerable Target Application (Node.js 20 / Express)
+# Hardened non-root Dockerfile for Vulnerable Target Application (Node.js 20 / Express)
 
-FROM node:20-alpine
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
 
 WORKDIR /app
 
-# Install curl and wget to support docker healthchecks
-RUN apk add --no-cache wget curl
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --omit=dev && \
+    mkdir -p /var/log/app && \
+    chown -R node:node /app /var/log/app && \
+    chmod 0755 /var/log/app
 
-COPY package.json ./
-RUN npm install --omit=dev
+COPY --chown=node:node src/ ./src/
+COPY --chown=node:node public/ ./public/
 
-COPY src/ ./src/
-COPY public/ ./public/
+USER node
 
 EXPOSE 3000
 

@@ -16,8 +16,8 @@ router.get('/search', async (req, res) => {
       <title>Search Results</title>
     </head>
     <body>
-      <h1>Kết quả tìm kiếm cho: ${query}</h1>
-      <p>Không tìm thấy bài viết nào phù hợp.</p>
+      <h1>Search results for: ${query}</h1>
+      <p>No matching articles were found.</p>
     </body>
     </html>
   `;

@@ -9,14 +9,44 @@ import re
 import hashlib
 from typing import Optional, Dict, Any, List
 
-# CRS evaluation rules: they report the total score, they do not detect an attack family themselves
+# CRS evaluation / meta / exclusion / processor rules that do not represent attack signatures themselves
 INBOUND_EVAL_RULE = 949110
 OUTBOUND_EVAL_RULE = 959100
 META_RULES = {INBOUND_EVAL_RULE, OUTBOUND_EVAL_RULE, 980130, 980140, 980170}
+NON_DETECTION_RULE_IDS = META_RULES | {1000005, 1000100}
 
 _TOTAL_SCORE = re.compile(r"Total (?:Inbound |Outbound )?Score:\s*(\d+)", re.IGNORECASE)
 _MATCHED_VAR = re.compile(r"found within ([A-Z_]+(?::[^:\s]+)?)")
 _MATCH_AGAINST_VAR = re.compile(r"against variable `([^']+)'")
+
+_SEVERITY_POINTS = {
+    "2": 5,
+    "CRITICAL": 5,
+    "3": 4,
+    "ERROR": 4,
+    "4": 3,
+    "WARNING": 3,
+    "5": 2,
+    "NOTICE": 2,
+    "6": 1,
+    "INFO": 1,
+}
+
+
+def is_valid_detection_rule(rule_id: Any) -> bool:
+    """
+    Returns True when rule_id is a genuine CRS or custom detection rule,
+    excluding evaluation/meta/config/processor/exclusion rules.
+    """
+    try:
+        rid = int(rule_id)
+    except (TypeError, ValueError):
+        return False
+    if rid in NON_DETECTION_RULE_IDS:
+        return False
+    if 900000 <= rid <= 911999:
+        return False
+    return True
 
 
 def _message_text(msg: Dict[str, Any]) -> str:
@@ -35,23 +65,38 @@ def _rule_id(msg: Dict[str, Any]) -> Optional[int]:
 def extract_scores(messages: List[Dict[str, Any]]) -> tuple:
     """
     Returns (inbound_score, outbound_score).
-    CRS v4 writes the total only in its evaluation rules:
-      949110 'Inbound Anomaly Score Exceeded (Total Score: 10)'
-      959100 'Outbound Anomaly Score Exceeded (Total Score: 4)'
-    When no evaluation rule fired, the total stayed below the threshold and is not logged (0 here).
+    CRS v4 writes the total in evaluation rules (949110 / 959100 / 980xxx).
+    When no evaluation rule fired (e.g. sub-threshold hits 1..4), falls back
+    to summing severity points from valid detection rules so below-threshold
+    matches are preserved for tuning analysis.
     """
     inbound, outbound = 0, 0
+    fallback_inbound = 0
     for msg in messages:
         match = _TOTAL_SCORE.search(_message_text(msg))
-        if not match:
+        if match:
+            score = int(match.group(1))
+            rid = _rule_id(msg)
+            text = msg.get("message", "").lower()
+            if rid == OUTBOUND_EVAL_RULE or "outbound" in text:
+                outbound = max(outbound, score)
+            else:
+                inbound = max(inbound, score)
             continue
-        score = int(match.group(1))
+
         rid = _rule_id(msg)
-        text = msg.get("message", "").lower()
-        if rid == OUTBOUND_EVAL_RULE or "outbound" in text:
-            outbound = max(outbound, score)
-        else:
-            inbound = max(inbound, score)
+        if is_valid_detection_rule(rid):
+            details = msg.get("details", {}) or {}
+            sev_raw = str(details.get("severity") or "").strip().upper()
+            pts = _SEVERITY_POINTS.get(sev_raw, 0)
+            if pts == 0 and rid is not None and rid >= 1000000:
+                msg_lower = _message_text(msg).lower()
+                if any(tok in msg_lower for tok in ("attack", "ssrf", "block", "attempt", "detected")):
+                    pts = 5
+            fallback_inbound += pts
+
+    if inbound == 0 and fallback_inbound > 0:
+        inbound = fallback_inbound
     return inbound, outbound
 
 
@@ -63,19 +108,18 @@ def extract_inbound_score(messages: List[Dict[str, Any]]) -> int:
 def identify_root_rule(messages: List[Dict[str, Any]]) -> tuple:
     """
     Identifies the primary offending attack rule from triggered CRS messages.
-    Skips evaluation/meta rules (949110 / 959100 / 980xxx) and prefers attack family rules
+    Skips evaluation/meta/config rules and prefers attack family rules
     (930xxx-944xxx: LFI, RFI, RCE, PHP, XSS, SQLi...). Custom rules are used as a fallback.
     """
     root = (None, None, None, None)
     for msg in messages:
         rule_id = _rule_id(msg)
-        if rule_id is None or rule_id in META_RULES:
+        if rule_id is None or not is_valid_detection_rule(rule_id):
             continue
         details = msg.get("details", {}) or {}
         data = details.get("data")
         variable = details.get("variable")
         if not variable:
-            # "Matched Data: ... found within ARGS:q: ..." or "... against variable `REQUEST_HEADERS:Host' ..."
             found = _MATCHED_VAR.search(data or "") or _MATCH_AGAINST_VAR.search(details.get("match") or "")
             variable = found.group(1) if found else None
         candidate = (rule_id, details.get("ruleName") or msg.get("message"), data, variable)
@@ -100,8 +144,25 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
         return None
 
     txn = data.get("transaction", {}) if isinstance(data, dict) else {}
-    if not txn:
+    if not isinstance(txn, dict) or not txn:
         return None
+
+    for key in ("request", "response", "producer"):
+        if not isinstance(txn.get(key, {}), dict):
+            return None
+    req = txn.get("request", {})
+    if not isinstance(req.get("headers", {}), dict):
+        return None
+    messages = txn.get("messages", [])
+    if not isinstance(messages, list):
+        return None
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("details", {}), dict):
+            return None
+        if not isinstance(msg.get("message", ""), str):
+            return None
+        if any(not isinstance(msg.get("details", {}).get(k, ""), str) for k in ("match", "data")):
+            return None
 
     # 1. SHA-256 fingerprint of the raw line, kept as a reference to the audit entry
     raw_log_ref = "sha256:" + hashlib.sha256(json_str.strip().encode("utf-8")).hexdigest()
@@ -115,28 +176,10 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
     correlation_id = None
     for k, v in headers.items():
         if k.lower() == "x-request-id":
-            correlation_id = str(v).strip() or None
+            correlation_id = v.strip() if isinstance(v, str) and len(v) <= 64 else None
             break
 
-    # 3. Engine mode and enforcement
-    # producer.secrules_engine is "Enabled" (Blocking), "DetectionOnly" or "Disabled"
-    producer = txn.get("producer", {}) or {}
-    engine_mode = producer.get("secrules_engine")
-    waf_http_code = (txn.get("response", {}) or {}).get("http_code")
-    legacy_action = str(producer.get("action", "")).lower()
-
-    # A DetectionOnly engine never interrupts; a 403 in that mode comes from the application
-    if engine_mode == "DetectionOnly":
-        disruptive_action = "allow" if waf_http_code is not None else "none"
-    elif waf_http_code == 403 or legacy_action in ("interrupted", "block", "deny"):
-        disruptive_action = "block"
-    elif waf_http_code is not None:
-        disruptive_action = "allow"
-    else:
-        disruptive_action = "none"
-    interrupt_phase = producer.get("phase", 2) if disruptive_action == "block" else None
-
-    # 4. Rules and anomaly scores
+    # 3. Rules and anomaly scores
     messages = txn.get("messages", []) or []
     matched_rule_ids = []
     for msg in messages:
@@ -146,6 +189,23 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
 
     root_id, root_name, payload_snippet, matched_var = identify_root_rule(messages)
     inbound_score, outbound_score = extract_scores(messages)
+
+    # 4. Engine mode and enforcement (anti-HTTP-403-fallacy check)
+    producer = txn.get("producer", {}) or {}
+    engine_mode = producer.get("secrules_engine")
+    waf_http_code = (txn.get("response", {}) or {}).get("http_code")
+    legacy_action = str(producer.get("action", "")).lower()
+    interrupted = txn.get("is_interrupted", txn.get("interrupted"))
+    explicitly_denied = interrupted is True or (
+        interrupted is None and legacy_action in ("interrupted", "block", "deny")
+    )
+    if engine_mode == "Enabled" and explicitly_denied:
+        disruptive_action = "block"
+    elif interrupted is False or engine_mode == "DetectionOnly" or legacy_action == "allow":
+        disruptive_action = "allow"
+    else:
+        disruptive_action = "none"
+    interrupt_phase = producer.get("phase") if disruptive_action == "block" else None
 
     return {
         "waf_txn_id": waf_txn_id,
@@ -176,6 +236,7 @@ def get_sample_audit_log_sqli() -> str:
             "client_ip": "127.0.0.1",
             "time_stamp": "Mon Nov  2 14:32:05 2026",
             "unique_id": "172753392512.928174",
+            "is_interrupted": True,
             "request": {
                 "method": "POST",
                 "uri": "/login",
@@ -273,8 +334,6 @@ def run_tests():
     print("=" * 78)
     print("           WAFBench ModSecurity Log Parser Verification Suite")
     print("=" * 78)
-
-    # The values below are fixtures for checking the parser only
 
     print("\n[Test 1] SQL Injection record (Blocking mode)...")
     p = parse_audit_record(get_sample_audit_log_sqli())

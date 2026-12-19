@@ -2,7 +2,7 @@
   "case_id": "PATH-012",
   "family": "Path Traversal",
   "label": "malicious",
-  "endpoint": "/file?filename=....//....//....//....//etc/passwd",
+  "endpoint": "/file?filename=./.././..//./.././..//etc/passwd",
   "method": "GET",
   "headers": {
     "X-Request-ID": "{correlation_id}",

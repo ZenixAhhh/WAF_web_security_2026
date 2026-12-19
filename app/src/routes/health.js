@@ -32,13 +32,22 @@ router.get('/health', async (req, res) => {
   } catch (err) {
     return res.status(500).json({
       status: 'ERROR',
-      error: err.message,
+      error: 'Database health check failed',
       correlation_id: req.correlationId
     });
   }
 });
 
 router.post('/health/reset', async (req, res) => {
+  const expectedToken = (process.env.RESET_AUTH_TOKEN || '').trim();
+  if (!expectedToken || req.headers['x-reset-token'] !== expectedToken) {
+    return res.status(403).json({
+      success: false,
+      error: 'Forbidden: Invalid or missing reset authorization token',
+      correlation_id: req.correlationId
+    });
+  }
+
   const start = Date.now();
   try {
     const seedSql = getSeedSql();
@@ -46,12 +55,11 @@ router.post('/health/reset', async (req, res) => {
     // Reset and seed Fixture F1 state in PostgreSQL
     await db.query(seedSql);
 
-    // Trigger log reset on mock-internal service
+    // Trigger log reset on mock-internal service; fail loudly if mock reset fails
     const mockUrl = process.env.MOCK_SERVICE_URL || 'http://mock-internal:8080';
-    try {
-      await axios.post(`${mockUrl}/reset`, {}, { timeout: 2000 });
-    } catch (mockErr) {
-      // Mock reset warning
+    const mockResp = await axios.post(`${mockUrl}/reset`, {}, { timeout: 2000 });
+    if (mockResp.status !== 200 || !mockResp.data || mockResp.data.reset !== true) {
+      throw new Error(`Unexpected mock-internal reset response status=${mockResp.status}`);
     }
 
     const duration = Date.now() - start;
@@ -65,7 +73,7 @@ router.post('/health/reset', async (req, res) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      error: err.message,
+      error: err.message || 'Fixture reset failed',
       correlation_id: req.correlationId
     });
   }

@@ -20,7 +20,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Label, Static
 
 from tui.sanitizers import safe_str
-from tui.theme import BADGE_BLOCKED, BADGE_FAIL, BADGE_OK, BADGE_PASSED, BADGE_READY, BADGE_WAIT
+from tui.theme import BADGE_FAIL, BADGE_OK, BADGE_READY, BADGE_WAIT
 
 # Core paths
 CLI_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -80,7 +80,7 @@ class CanaryResetView(VerticalScroll):
         super().__init__(*args, **kwargs)
         self.logs: List[str] = [
             f"[{self._now()}] {BADGE_READY} Laboratory initialized. Gateway: {GATEWAY_URL} | Direct App: {DIRECT_URL}",
-            f"[{self._now()}] {BADGE_OK} Infrastructure verified: Dell Host <-> KVM Guest VM (100.66.229.98).",
+            f"[{self._now()}] {BADGE_OK} Canary & Fast Reset Gate ready.",
         ]
         self.current_mode = "DetectionOnly"
 
@@ -177,7 +177,7 @@ class CanaryResetView(VerticalScroll):
         self._append_log(f"{BADGE_WAIT} Invoking POST {DIRECT_URL}/health/reset...")
         try:
             t0 = time.perf_counter()
-            resp = requests.post(f"{DIRECT_URL}/health/reset", timeout=5.0)
+            resp = requests.post(f"{DIRECT_URL}/health/reset", headers=manager.reset_headers(), timeout=5.0)
             latency_s = time.perf_counter() - t0
 
             if resp.status_code == 200:
@@ -200,7 +200,7 @@ class CanaryResetView(VerticalScroll):
     def refresh_data(self) -> None:
         """Queries gateway mode from container config and updates UI."""
         try:
-            rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/etc/modsecurity.d/main.conf"])
+            rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"])
             if rc == 0:
                 if "on" in out.lower() and "detectiononly" not in out.lower():
                     self.current_mode = "Blocking"

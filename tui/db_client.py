@@ -57,11 +57,13 @@ def fetch_events_and_config(
             connect_timeout=2,
         )
         cur = conn.cursor()
-        cur.execute("SELECT * FROM normalized_events ORDER BY id DESC LIMIT %s;", (limit,))
+        cur.execute("""SELECT * FROM normalized_events
+                       WHERE batch_id = (SELECT batch_id FROM normalized_events ORDER BY id DESC LIMIT 1)
+                       ORDER BY id DESC""")
         rows = [dict(r) for r in cur.fetchall()]
 
         try:
-            cur.execute("SELECT * FROM evaluation_metrics ORDER BY id DESC LIMIT 1;")
+            cur.execute("SELECT * FROM evaluation_metrics WHERE batch_id = %s;", (rows[0]["batch_id"] if rows else None,))
             m_row = cur.fetchone()
             if m_row:
                 metrics_cfg = dict(m_row)
@@ -76,7 +78,7 @@ def fetch_events_and_config(
     except Exception:
         pass
 
-    if os.path.exists(SAMPLE_EVENTS_PATH):
+    if os.getenv("WAFBENCH_DEMO") == "1" and os.path.exists(SAMPLE_EVENTS_PATH):
         try:
             with open(SAMPLE_EVENTS_PATH, "r", encoding="utf-8") as fp:
                 data = json.load(fp)
@@ -139,6 +141,7 @@ def compute_metrics_summary(
     Computes Table 5.2 quantitative KPIs (DR, BR, FPR_D, FPR_B, RPR)
     strictly from contract-evaluable events.
     """
+    events = [e for e in events if e.get("state") != "Direct-to-App"]
     attempted = len(events)
     valid_events = [e for e in events if is_contract_evaluable(e)]
     evaluable = len(valid_events)
@@ -162,6 +165,8 @@ def compute_metrics_summary(
     }
     for e in valid_events:
         cell = str(e.get("metric_cell") or "").strip()
+        if cell == "FN_B_STAR":
+            cell = "FN_B"
         if cell in counts:
             counts[cell] += 1
 
@@ -266,7 +271,7 @@ def compute_family_breakdown(events: List[Dict[str, Any]]) -> List[Dict[str, Any
             if normalize_family_name(e.get("family_id") or e.get("family")) == fam
         ]
         tp_b = sum(1 for e in sub if e.get("metric_cell") == "TP_B")
-        fn_b = sum(1 for e in sub if e.get("metric_cell") == "FN_B")
+        fn_b = sum(1 for e in sub if e.get("metric_cell") in ("FN_B", "FN_B_STAR"))
         fp_b = sum(1 for e in sub if e.get("metric_cell") == "FP_B")
         tn_b = sum(1 for e in sub if e.get("metric_cell") == "TN_B")
 

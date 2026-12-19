@@ -1,17 +1,13 @@
 -- ==============================================================================
--- WAFBench Normalized Event Store Schema (PostgreSQL 16)
+-- WAFBench Normalized Event Store Schema (PostgreSQL 16+)
 -- Conforming to Table 4.3 (Normalized Events) & Table 4.6 (Evaluation Metrics)
 -- ==============================================================================
 
-DROP TABLE IF EXISTS ingest_offsets CASCADE;
-DROP TABLE IF EXISTS waf_audit_events CASCADE;
-DROP TABLE IF EXISTS evaluation_metrics CASCADE;
-DROP TABLE IF EXISTS normalized_events CASCADE;
 
 -- ------------------------------------------------------------------------------
 -- Table 4.3: Normalized Events (3-Tier Correlated Telemetry Records)
 -- ------------------------------------------------------------------------------
-CREATE TABLE normalized_events (
+CREATE TABLE IF NOT EXISTS normalized_events (
     id SERIAL PRIMARY KEY,
 
     -- Identity & Correlation Fields
@@ -22,7 +18,7 @@ CREATE TABLE normalized_events (
     family_id VARCHAR(64) NOT NULL,                 -- Threat category (SQLi, XSS, Path_Trav, SSRF)
     label VARCHAR(32) NOT NULL,                     -- Ground truth label: malicious | benign | edge
     state VARCHAR(32) NOT NULL,                     -- WAF mode: Direct-to-App | DetectionOnly | Blocking
-    repetition INT DEFAULT 1,                       -- Repetition sequence index (1..3)
+    repetition INT DEFAULT 1,                       -- Repetition sequence index
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 
     -- Tier 1: Client Observation Fields (Test Runner Capture)
@@ -55,8 +51,8 @@ CREATE TABLE normalized_events (
     oracle_observation TEXT,                        -- Oracle state diagnosis (e.g., unauthorized_session)
 
     -- Derived Evaluation Fields & Verdicts
-    detected BOOLEAN DEFAULT FALSE,                 -- True if 949110/959100/custom rule fired or score >= threshold
-    backend_effect BOOLEAN DEFAULT FALSE,           -- True if application oracle confirmed compromise
+    detected BOOLEAN DEFAULT FALSE,                 -- True if valid detection rule(s) matched and score >= threshold
+    backend_effect BOOLEAN DEFAULT NULL,           -- True if application oracle confirmed compromise
     validity VARCHAR(32) DEFAULT 'VALID',           -- VALID | E_HEALTH | E_FIXTURE | E_MODE | E_CORRELATION | I_*
     invalid_reason TEXT,                            -- Explanation if validity != 'VALID'
     verdict VARCHAR(32),                            -- PASS | FAIL | INVALID | INCONCLUSIVE
@@ -68,10 +64,8 @@ CREATE TABLE normalized_events (
 
 -- ------------------------------------------------------------------------------
 -- Stage 2 staging: one parsed audit record per correlation_id.
--- The WAF can log a request before the runner has inserted its row, so the
--- record is kept here and joined later instead of being lost.
 -- ------------------------------------------------------------------------------
-CREATE TABLE waf_audit_events (
+CREATE TABLE IF NOT EXISTS waf_audit_events (
     correlation_id VARCHAR(64) PRIMARY KEY,
     waf_txn_id VARCHAR(64),
     parsed JSONB NOT NULL,                          -- Output of log_parser.parse_audit_record
@@ -79,9 +73,21 @@ CREATE TABLE waf_audit_events (
 );
 
 -- ------------------------------------------------------------------------------
--- Durable read position of the audit log (survives worker restarts)
+-- Stage 2 staging: application access events keyed by correlation_id.
 -- ------------------------------------------------------------------------------
-CREATE TABLE ingest_offsets (
+CREATE TABLE IF NOT EXISTS app_access_events (
+    correlation_id VARCHAR(64) PRIMARY KEY,
+    status INT,
+    method VARCHAR(16),
+    path TEXT,
+    duration_ms DOUBLE PRECISION,
+    received_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ------------------------------------------------------------------------------
+-- Durable read position of tailed log files (survives worker restarts)
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ingest_offsets (
     log_path TEXT PRIMARY KEY,
     inode BIGINT,                                   -- Detects rotation: a new file has a new inode
     file_offset BIGINT NOT NULL DEFAULT 0,          -- Byte offset after the last fully processed line
@@ -91,10 +97,14 @@ CREATE TABLE ingest_offsets (
 -- ------------------------------------------------------------------------------
 -- Table 4.6: Evaluation Metrics (Batch-level Aggregated Benchmark Results)
 -- ------------------------------------------------------------------------------
-CREATE TABLE evaluation_metrics (
+CREATE TABLE IF NOT EXISTS evaluation_metrics (
     id SERIAL PRIMARY KEY,
     batch_id VARCHAR(64) UNIQUE NOT NULL,           -- Batch run identifier
     config_revision VARCHAR(64) NOT NULL DEFAULT 'C0', -- WAF config baseline: C0 (Default) or C1 (Tuned)
+    paranoia_level INT NOT NULL DEFAULT 1,
+    inbound_threshold INT NOT NULL DEFAULT 5,
+    outbound_threshold INT NOT NULL DEFAULT 4,
+    crs_version VARCHAR(32) NOT NULL DEFAULT 'unknown',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
 
     -- Pre-filtering & Sample Accounting

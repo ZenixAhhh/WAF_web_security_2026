@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """WAFBench Telemetry Worker Daemon (Stage 2 Evidence Collection -> Stage 3 Correlation Engine)
 
-Reads the ModSecurity audit log line by line, stages each record in event-db, joins it with the
-runner's row on X-Request-ID and classifies the row. A periodic pass classifies rows whose
-audit record never came (a clean request is not logged under SecAuditEngine RelevantOnly).
-
-Reading position:
-  The byte offset after the last fully processed line is stored in event-db (ingest_offsets),
-  so records written while the worker was down or starting are read on the next start.
-  A new inode or a file smaller than the offset means rotation/truncation: read from byte 0.
-  A line without its trailing newline is still being written: wait instead of parsing half a record.
+Reads the ModSecurity audit log (and optional vulnerable-app access log) line by line
+with durable byte-offset/inode tracking, stages each record in event-db, joins it
+with the runner's row on X-Request-ID, and classifies the row.
 """
 
-import sys
+import json
 import os
+import sys
 import time
 from typing import Optional, Tuple
 
-# Ensure imports work whether run inside Docker or from repository root
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from log_parser import parse_audit_record, get_sample_audit_log_sqli, get_sample_audit_log_benign
@@ -25,7 +19,8 @@ import db
 import correlation
 
 LOG_FILE = os.getenv("LOG_FILE_PATH", "/var/log/modsec/audit.log")
-POLL_INTERVAL_S = 0.3
+APP_LOG_FILE = os.getenv("APP_LOG_FILE_PATH", "/var/log/app/access.log")
+POLL_INTERVAL_S = float(os.getenv("TELEMETRY_POLL_INTERVAL_S", "0.05"))
 SWEEP_INTERVAL_S = float(os.getenv("CORRELATION_SWEEP_S", "1"))
 OFFSET_SAVE_INTERVAL_S = 1.0
 DB_RETRY_S = 2.0
@@ -34,12 +29,11 @@ DB_RETRY_S = 2.0
 def process_audit_line(line: str, persist_db: bool = True) -> Tuple[Optional[dict], bool]:
     """
     Parses one audit line and, with persist_db, stages it and correlates its row.
-    Returns (parsed or None, ok). ok is False only when the database write failed,
-    in which case the caller must not move past this line.
+    Returns (parsed or None, ok).
     """
     parsed = parse_audit_record(line)
     if not parsed or not parsed.get("correlation_id"):
-        return None, True   # not JSON, or traffic without X-Request-ID (not ours)
+        return None, True
 
     corr_id = parsed["correlation_id"]
     print(
@@ -60,9 +54,30 @@ def process_audit_line(line: str, persist_db: bool = True) -> Tuple[Optional[dic
         else:
             print("    -> staged; runner row not inserted yet, it will be joined on arrival")
     except Exception as e:
-        # The record is staged, so the periodic pass will classify the row later
         print(f"    -> staged; correlation deferred ({e})")
     return parsed, True
+
+
+def process_app_line(line: str, persist_db: bool = True) -> Tuple[Optional[dict], bool]:
+    """Parses one vulnerable-app single-line JSON log entry and stages app receipt."""
+    s = (line or "").strip()
+    if not s.startswith("{"):
+        return None, True
+    try:
+        entry = json.loads(s)
+    except Exception:
+        return None, True
+    if not isinstance(entry, dict):
+        return None, True
+    corr_id = str(entry.get("correlation_id") or "").strip()
+    if not corr_id or entry.get("tier") != "vulnerable-app":
+        return None, True
+    if not persist_db:
+        return entry, True
+    if not db.stage_app_access(entry):
+        return entry, False
+    db.update_app_telemetry(corr_id, entry)
+    return entry, True
 
 
 class OffsetStore:
@@ -78,11 +93,87 @@ class OffsetStore:
         saved = db.get_offset(self.path)
         if saved and saved.get("inode") == inode and 0 <= saved.get("file_offset", 0) <= size:
             return int(saved["file_offset"])
-        return 0   # first run, rotated file or truncated file: start from the beginning
+        return 0
 
     def save(self, inode: int, offset: int) -> None:
         if self.persist:
             db.save_offset(self.path, inode, offset)
+
+
+class _LogFollower:
+    """Non-blocking byte-offset/inode tailer for a single log file."""
+
+    def __init__(self, path: str, handler, persist_db: bool, continuous: bool):
+        self.path = path
+        self.handler = handler
+        self.persist_db = persist_db
+        self.store = OffsetStore(path, persist=persist_db and continuous)
+        self.continuous = continuous
+        self.fp = None
+        self.inode = None
+        self.offset = 0
+        self.last_saved = 0
+        self.last_save_t = time.time()
+
+    def _open_if_ready(self) -> bool:
+        if self.fp is not None:
+            return True
+        if not os.path.exists(self.path):
+            return False
+        self.fp = open(self.path, "rb")
+        st = os.fstat(self.fp.fileno())
+        self.inode = st.st_ino
+        self.offset = self.store.load(self.inode, st.st_size)
+        self.fp.seek(self.offset)
+        self.last_saved = self.offset
+        print(f"[+] Reading {self.path} from byte {self.offset} (inode {self.inode})")
+        return True
+
+    def poll(self) -> tuple:
+        """Reads all complete lines currently available. Returns (lines_read, db_ok)."""
+        if not self._open_if_ready():
+            return 0, True
+
+        count = 0
+        while True:
+            pos = self.fp.tell()
+            raw = self.fp.readline()
+            if raw.endswith(b"\n") or (raw and not self.continuous):
+                _, ok = self.handler(raw.decode("utf-8", "replace"), self.persist_db)
+                if not ok:
+                    self.fp.seek(pos)
+                    return count, False
+                self.offset = self.fp.tell()
+                count += 1
+            elif raw:
+                self.fp.seek(pos)
+                break
+            else:
+                break
+
+        now = time.time()
+        if self.offset != self.last_saved and (now - self.last_save_t >= OFFSET_SAVE_INTERVAL_S or count > 0):
+            self.store.save(self.inode, self.offset)
+            self.last_saved, self.last_save_t = self.offset, now
+
+        if self.continuous:
+            try:
+                st = os.stat(self.path)
+                if st.st_ino != self.inode or st.st_size < self.offset:
+                    print(f"[*] Log rotation/truncation detected on {self.path}. Reading from byte 0...")
+                    self.fp.close()
+                    self.fp = open(self.path, "rb")
+                    self.inode = os.fstat(self.fp.fileno()).st_ino
+                    self.offset = 0
+                    self.last_saved = -1
+            except OSError:
+                pass
+        return count, True
+
+    def close(self):
+        if self.fp is not None:
+            self.fp.close()
+            self.fp = None
 
 
 def wait_for_database():
@@ -92,55 +183,54 @@ def wait_for_database():
     db.ensure_schema()
 
 
-def tail_audit_log(file_path: str = LOG_FILE, continuous: bool = True, persist_db: bool = True):
+def tail_audit_log(
+    file_path: str = LOG_FILE,
+    continuous: bool = True,
+    persist_db: bool = True,
+    app_log_path: Optional[str] = APP_LOG_FILE,
+):
     """
-    Follows the audit log. continuous=False reads a file once from byte 0 and exits (replay).
+    Follows the audit log (and optional app access log).
+    continuous=False reads a file once from byte 0 and exits (replay).
     """
     print("=" * 78)
     print("             WAFBench Telemetry Ingestion Daemon (worker.py)")
     print("=" * 78)
     print(f" Target Log File : {file_path}")
+    print(f" App Log File    : {app_log_path or 'disabled'}")
     print(f" Continuous Tail : {continuous}")
     print(f" Timeout / Sweep : {correlation.CORRELATION_TIMEOUT_S}s / {SWEEP_INTERVAL_S}s")
-    print(f" Thresholds      : inbound {correlation.INBOUND_THRESHOLD}, outbound {correlation.OUTBOUND_THRESHOLD}")
     print("-" * 78)
 
     if persist_db:
         wait_for_database()
-    store = OffsetStore(file_path, persist=persist_db and continuous)
 
     while not os.path.exists(file_path):
+        if not continuous:
+            print(f"[!] Audit log file not found: {file_path}")
+            return
         print(f"[*] Waiting for {file_path} to be created by WAF Gateway...")
-        time.sleep(2)
+        time.sleep(1.0)
 
-    f = open(file_path, "rb")
-    inode = os.fstat(f.fileno()).st_ino
-    offset = store.load(inode, os.fstat(f.fileno()).st_size)
-    f.seek(offset)
-    print(f"[+] Reading from byte {offset} (inode {inode})")
+    audit_follower = _LogFollower(file_path, process_audit_line, persist_db, continuous)
+    app_follower = _LogFollower(app_log_path, process_app_line, persist_db, continuous) if app_log_path else None
+    last_sweep_t = 0.0
 
-    last_saved, last_save_t, last_sweep_t = offset, time.time(), 0.0
     try:
         while True:
-            pos = f.tell()
-            raw = f.readline()
+            n_audit, ok_audit = audit_follower.poll()
+            if not ok_audit:
+                time.sleep(DB_RETRY_S)
+                continue
 
-            if raw.endswith(b"\n") or (raw and not continuous):
-                _, ok = process_audit_line(raw.decode("utf-8", "replace"), persist_db)
-                if not ok:
-                    f.seek(pos)   # database unavailable: retry the same record later
+            n_app = 0
+            if app_follower is not None:
+                n_app, ok_app = app_follower.poll()
+                if not ok_app:
                     time.sleep(DB_RETRY_S)
                     continue
-                offset = f.tell()
-            elif raw:
-                f.seek(pos)       # partial line: the WAF is still writing it
-            elif not continuous:
-                break
 
             now = time.time()
-            if offset != last_saved and (now - last_save_t >= OFFSET_SAVE_INTERVAL_S or not raw):
-                store.save(inode, offset)
-                last_saved, last_save_t = offset, now
             if persist_db and now - last_sweep_t >= SWEEP_INTERVAL_S:
                 try:
                     n = correlation.run_correlation_pass()
@@ -148,34 +238,25 @@ def tail_audit_log(file_path: str = LOG_FILE, continuous: bool = True, persist_d
                         print(f"[*] Correlation pass classified {n} row(s)")
                 except Exception as e:
                     print(f"[!] Correlation pass failed, retrying next interval: {e}")
+                else:
+                    with open("/tmp/wafbench-alive", "w") as marker:
+                        marker.write(str(time.time()))
                 last_sweep_t = now
 
-            if raw.endswith(b"\n"):
-                continue
-
-            # Idle or waiting on a partial line: check for rotation/truncation, then sleep
-            try:
-                st = os.stat(file_path)
-                if st.st_ino != inode or st.st_size < offset:
-                    print("[*] Log rotation/truncation detected. Reading the new file from byte 0...")
-                    f.close()
-                    f = open(file_path, "rb")
-                    inode, offset, last_saved = os.fstat(f.fileno()).st_ino, 0, -1
-                    continue
-            except OSError:
-                pass   # file briefly missing during rotation
-            time.sleep(POLL_INTERVAL_S)
+            if not continuous:
+                break
+            if n_audit == 0 and n_app == 0:
+                time.sleep(POLL_INTERVAL_S)
     finally:
-        f.close()
+        audit_follower.close()
+        if app_follower is not None:
+            app_follower.close()
         if persist_db and not continuous:
             correlation.run_correlation_pass(timeout_s=0, limit=100000)
 
 
 def run_local_daemon_demo():
-    """
-    Streams two records, one of them written in two parts, through the reader without a database.
-    Shows that a half-written line is not parsed until its newline arrives.
-    """
+    """Streams two records, one written in two parts, without a database."""
     import tempfile
     import threading
 
@@ -241,7 +322,7 @@ if __name__ == "__main__":
             target_file = sys.argv[sys.argv.index("--file") + 1]
         except IndexError:
             sys.exit("Usage: python worker.py --file <path_to_audit_log> [--no-db]")
-        tail_audit_log(target_file, continuous=False, persist_db="--no-db" not in sys.argv)
+        tail_audit_log(target_file, continuous=False, persist_db="--no-db" not in sys.argv, app_log_path=None)
         sys.exit(0)
 
     tail_audit_log(LOG_FILE, continuous=True)

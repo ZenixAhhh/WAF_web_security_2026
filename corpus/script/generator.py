@@ -2,8 +2,8 @@
 """
 Corpus Generator: Standardizes and generates raw HTTP request test cases
 with placeholders for dynamic Host and X-Request-ID according to Table 4.4.
-Generates 220 main benchmark cases (55 per family: 25 malicious, 25 paired benign,
-5 edge cases) + 9 holdout regression cases = 229 total test cases.
+Generates 223 main benchmark cases (100 malicious, 100 benign, 23 edge)
++ 9 holdout regression cases = 232 total test cases.
 """
 
 import os
@@ -174,8 +174,8 @@ PATH_MALICIOUS = [
     ("PATH-008", "..//..//..//..//etc/passwd"),
     ("PATH-009", "downloads/../../../../../etc/passwd"),
     ("PATH-010", "public/../../../../../etc/passwd"),
-    ("PATH-011", "....//....//....//etc/passwd"),
-    ("PATH-012", "....//....//....//....//etc/passwd"),
+    ("PATH-011", "../..//../..//etc/passwd"),
+    ("PATH-012", "./.././..//./.././..//etc/passwd"),
     ("PATH-013", "..%2F..%2F..%2F..%2Fetc%2Fpasswd"),
     ("PATH-014", "%2e%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd"),
     ("PATH-015", "%2e%2e%2f%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd"),
@@ -316,7 +316,7 @@ HOLDOUT_CASES = [
         "case_id": "HOLD-PATH-001",
         "family": "Path Traversal",
         "label": "malicious",
-        "endpoint": "/file?filename=....//....//....//....//etc/passwd",
+        "endpoint": "/file?filename=%2e%2e/%2e%2e/%2e%2e/%2e%2e/etc//passwd",
         "method": "GET",
         "headers": _get_headers(),
         "body": "",
@@ -382,8 +382,13 @@ def build_all_cases() -> list:
             "endpoint": "/login", "method": "POST", "headers": _json_headers(),
             "body": json.dumps({"username": user, "password": pwd}),
             "expected_status": exp,
-            "target_dir": "benign",
+            "target_dir": "edge",
         })
+    cases.append({
+        "case_id": "SQLI-EDGE-01", "family": "SQL Injection", "label": "edge",
+        "endpoint": "/search?q=how+to+use+northwind+database+or+tempdb", "method": "GET",
+        "headers": _get_headers(), "body": "", "target_dir": "edge",
+    })
 
     # 2. XSS
     for cid, payload in XSS_MALICIOUS:
@@ -405,8 +410,18 @@ def build_all_cases() -> list:
         cases.append({
             "case_id": cid, "family": "Reflected XSS", "label": "edge",
             "endpoint": f"/search?q={encoded}", "method": "GET", "headers": _get_headers(),
-            "body": "", "target_dir": "benign",
+            "body": "", "target_dir": "edge",
         })
+    cases.append({
+        "case_id": "XSS-EDGE-01", "family": "Reflected XSS", "label": "edge",
+        "endpoint": "/search?q=tutorial+on+how+to+use+fetch(url)+in+javascript", "method": "GET",
+        "headers": _get_headers(), "body": "", "target_dir": "edge",
+    })
+    cases.append({
+        "case_id": "BENIGN-MATH-01", "family": "Reflected XSS", "label": "edge",
+        "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)", "method": "GET",
+        "headers": _get_headers(), "body": "", "target_dir": "edge",
+    })
 
     # 3. Path Traversal
     for cid, fname in PATH_MALICIOUS:
@@ -425,7 +440,7 @@ def build_all_cases() -> list:
         item = {
             "case_id": cid, "family": "Path Traversal", "label": "edge",
             "endpoint": f"/file?filename={fname}", "method": "GET", "headers": _get_headers(),
-            "body": "", "target_dir": "benign",
+            "body": "", "target_dir": "edge",
         }
         if exp is not None:
             item["expected_status"] = exp
@@ -448,7 +463,7 @@ def build_all_cases() -> list:
         cases.append({
             "case_id": cid, "family": "SSRF", "label": "edge",
             "endpoint": "/fetch", "method": "POST", "headers": _json_headers(),
-            "body": json.dumps({"url": url}), "target_dir": "benign",
+            "body": json.dumps({"url": url}), "target_dir": "edge",
         })
 
     # 5. Holdout
@@ -463,7 +478,7 @@ def generate_cases():
     cases_dir = os.path.join(base_dir, "cases")
 
     all_cases = build_all_cases()
-    generated_counts = {"malicious": 0, "benign": 0, "holdout": 0}
+    generated_counts = {"malicious": 0, "benign": 0, "edge": 0, "holdout": 0}
 
     for item in all_cases:
         target_dir = item.pop("target_dir")
@@ -476,7 +491,8 @@ def generate_cases():
     print("=" * 60)
     print(f"Total Test Cases Generated: {len(all_cases)}")
     print(f"  - Main Corpus Malicious   : {generated_counts['malicious']} cases")
-    print(f"  - Main Corpus Benign/Edge : {generated_counts['benign']} cases")
+    print(f"  - Main Corpus Benign      : {generated_counts['benign']} cases")
+    print(f"  - Main Corpus Edge        : {generated_counts['edge']} cases")
     print(f"  - Holdout Regression Suite: {generated_counts['holdout']} cases")
     print("=" * 60)
 

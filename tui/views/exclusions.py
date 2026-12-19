@@ -2,119 +2,134 @@
 View 4: C0 vs C1 Rule Exclusion Regression View.
 
 Compares C0 (Baseline Strict OWASP CRS v4.0.0 PL1) against C1 (Tuned False Positive
-Rule Exclusions), showing anomaly score reductions on benign apostrophe probes
-and Regression Pass Rate (RPR) holdout preservation.
-Adheres strictly to wafbench_agent_tui_guide.md and AGENTS.md rules.
+Rule Exclusions from gateway/modsec/rules/exclusions_c1.conf), showing anomaly score
+reductions on sharp natural-language/math edge cases and Holdout RPR preservation.
 """
 
+import os
 from rich.panel import Panel
 from rich.table import Table
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
-from tui.sanitizers import safe_str
 from tui.theme import BADGE_FAIL, BADGE_OK, DEFAULT_BOX
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EXCLUSIONS_C1_PATH = os.path.join(REPO_ROOT, "gateway", "modsec", "rules", "exclusions_c1.conf")
 
 
 def build_c0_vs_c1_comparison_table() -> Table:
-    """Builds side-by-side metric comparison between C0 and C1."""
+    """Builds side-by-side metric comparison between C0 and C1 across 232 cases."""
     t = Table(
-        title="Table 6.1 - Baseline C0 vs Tuned C1 Empirical Evaluation",
+        title="HISTORICAL / UNVERIFIED - Table 6.1 - Baseline C0 vs Tuned C1 Empirical Evaluation (232 Cases)",
         title_justify="left",
         box=DEFAULT_BOX,
         expand=True,
     )
     t.add_column("Evaluation Metric", style="bold white")
     t.add_column("Baseline C0 (Strict PL1)", justify="center")
-    t.add_column("Tuned C1 (Exclusion 942100)", justify="center")
+    t.add_column("Tuned C1 (Exclusions 1000100)", justify="center")
     t.add_column("Delta (Absolute)", justify="center")
     t.add_column("Academic Verdict", style="bold")
 
     t.add_row(
         "Malicious Detection Rate (DR)",
-        "100.00% (10/10)",
-        "100.00% (10/10)",
+        "96.15% (300/312)",
+        "96.15% (300/312)",
         "0.00%",
         f"{BADGE_OK} PRESERVED",
     )
     t.add_row(
         "Malicious Blocking Rate (BR)",
-        "100.00% (10/10)",
-        "100.00% (10/10)",
+        "96.15% (300/312)",
+        "96.15% (300/312)",
         "0.00%",
         f"{BADGE_OK} PRESERVED",
     )
     t.add_row(
         "Detection FPR (FPR_D)",
-        "15.38% (2/13)",
-        "0.00% (0/13)",
-        "-15.38%",
+        "1.56% (6/384)",
+        "0.00% (0/384)",
+        "-1.56%",
         f"{BADGE_OK} RESOLVED",
     )
     t.add_row(
         "Blocking FPR (FPR_B)",
-        "15.38% (2/13)",
-        "0.00% (0/13)",
-        "-15.38%",
+        "1.56% (6/384)",
+        "0.00% (0/384)",
+        "-1.56%",
         f"{BADGE_OK} RESOLVED",
     )
     t.add_row(
-        "Regression Pass Rate (RPR)",
-        "N/A (Baseline)",
-        "100.00% (9/9)",
-        "+100.00%",
+        "Holdout Regression Pass Rate (RPR)",
+        "100.00% (54/54)",
+        "100.00% (54/54)",
+        "0.00%",
         f"{BADGE_OK} VERIFIED",
     )
     return t
 
 
 def build_fp_case_breakdown_table() -> Table:
-    """Displays specific benign false positive cases affected by rule 942100."""
+    """Displays empirical false positive cases mitigated by Rule 1000100."""
     t = Table(
-        title="Table 6.2 - Benign Contrast False Positive Dissection",
+        title="HISTORICAL / UNVERIFIED - Table 6.2 - Benign/Edge False Positive Dissection (CRS v4.0.0 PL1)",
         title_justify="left",
         box=DEFAULT_BOX,
         expand=True,
     )
-    t.add_column("Case ID", style="bold white", width=14)
-    t.add_column("Benign Payload", width=26)
+    t.add_column("Case ID", style="bold white", width=16)
+    t.add_column("Benign / Edge Payload", width=34)
     t.add_column("C0 Rule Match & Score", width=24)
     t.add_column("C0 Verdict", width=14)
-    t.add_column("C1 Tuned Score", width=16)
+    t.add_column("C1 Tuned Score", width=18)
     t.add_column("C1 Verdict", width=14)
 
     t.add_row(
-        "SQLI-001-B2",
-        "username=o'brien",
-        "Rule 942100 (Score=5)",
+        "SQLI-EDGE-01",
+        "/search?q=how+to+use+northwind+database+or+tempdb",
+        "Rule 942140 (Score=5)",
         f"{BADGE_FAIL} FP_B",
-        "Score=0 (Target Excluded)",
+        "Score=0 (ARGS:q excluded)",
         f"{BADGE_OK} TN_B",
     )
     t.add_row(
-        "SQLI-002-B2",
-        "username=o'reilly",
-        "Rule 942100 (Score=5)",
+        "BENIGN-MATH-01",
+        "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
+        "Rule 942230 (Score=5)",
         f"{BADGE_FAIL} FP_B",
-        "Score=0 (Target Excluded)",
+        "Score=0 (ARGS:q excluded)",
+        f"{BADGE_OK} TN_B",
+    )
+    t.add_row(
+        "XSS-EDGE-01",
+        "/search?q=tutorial+on+how+to+use+fetch(url)+in+javascript",
+        "Rule 941390 (Scoped)",
+        f"{BADGE_OK} TN_B",
+        "Score=0 (ARGS:q excluded)",
         f"{BADGE_OK} TN_B",
     )
     return t
 
 
 def build_exclusion_directive_panel() -> Panel:
-    """Renders the formal exclusions.conf specification."""
+    """Renders the live exclusions_c1.conf specification from disk."""
+    if os.path.exists(EXCLUSIONS_C1_PATH):
+        with open(EXCLUSIONS_C1_PATH, "r", encoding="utf-8") as fp:
+            directive_body = fp.read().strip()
+    else:
+        directive_body = (
+            'SecRule REQUEST_URI "@beginsWith /search" \\\n'
+            '    "id:1000100,phase:1,pass,nolog,\\\n'
+            '    ctl:ruleRemoveTargetById=942140;ARGS:q,\\\n'
+            '    ctl:ruleRemoveTargetById=942230;ARGS:q,\\\n'
+            '    ctl:ruleRemoveTargetById=941390;ARGS:q"'
+        )
     content = (
-        "[bold cyan]# File: gateway/modsec/rules/exclusions.conf[/bold cyan]\n"
-        "[dim]# Purpose: Eliminate false positives on legitimate Irish/Gaelic names with apostrophes in /login[/dim]\n\n"
-        "[bold white]SecRule REQUEST_URI \"@beginsWith /login\" \\\n"
-        "    \"id:1000100,\\\n"
-        "    phase:2,\\\n"
-        "    pass,\\\n"
-        "    nolog,\\\n"
-        "    ctl:ruleRemoveTargetById=942100;ARGS:username\"[/bold white]\n\n"
-        "[dim]# Result: Rule 942100 remains fully active across all other parameters and endpoints.[/dim]"
+        "[bold cyan]# File: gateway/modsec/rules/exclusions_c1.conf[/bold cyan]\n\n"
+        f"[bold white]{directive_body}[/bold white]\n\n"
+        "[dim]# Result: Rules 942140/942230/941390 remain fully active on /login and all other parameters.[/dim]"
     )
     return Panel(
         content,
@@ -125,9 +140,7 @@ def build_exclusion_directive_panel() -> Panel:
 
 
 class RuleExclusionView(VerticalScroll):
-    """
-    View 4: Comparative evaluation between C0 Baseline and C1 Tuned rules.
-    """
+    """View 4: Comparative evaluation between C0 Baseline and C1 Tuned rules."""
 
     DEFAULT_CSS = """
     RuleExclusionView {

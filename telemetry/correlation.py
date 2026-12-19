@@ -5,19 +5,23 @@ Joins the three evidence tiers on X-Request-ID and assigns validity, verdict and
 Conforming to Table 4.3 (Normalized Events), Table 4.6 (Evaluation Metrics)
 and Table 5.2 (Metric Classification Matrix).
 
-The classification rules match runner/oracle/validity_oracle.py so the database and the
-runner CSV give the same cell for the same evidence:
-  DetectionOnly : detected  -> TP_D / FP_D,  not detected -> FN_D / TN_D
-  Blocking      : blocked = detected AND client saw 403 -> TP_B / FP_B, else FN_B / TN_B
-  Direct-to-App : no cell (BASELINE), feeds the Baseline Gate only
+Serves as the single canonical source of truth for detection, validity,
+and metric-cell classification across both telemetry and runner.
 """
 
 import os
 import sys
 from typing import Optional, Dict, Any, List, Iterable
 
-# Ensure imports work whether run from repository root or inside Docker
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    from env_loader import apply_dotenv_defaults
+    apply_dotenv_defaults()
+except ImportError:
+    pass
+
+from log_parser import is_valid_detection_rule
 
 try:
     import db
@@ -32,17 +36,8 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-# Same variables the gateway reads (docker-compose / .env), so the threshold is not hard-coded twice
 INBOUND_THRESHOLD = _int_env("CRS_INBOUND_ANOMALY_THRESHOLD", 5)
 OUTBOUND_THRESHOLD = _int_env("CRS_OUTBOUND_ANOMALY_THRESHOLD", 4)
-
-# 949110/959100 = CRS inbound/outbound threshold exceeded; custom rule IDs differ between gateway branches
-DETECTION_RULE_IDS = {949110, 959100} | {
-    int(r) for r in os.getenv("WAF_CUSTOM_RULE_IDS", "10001,200001,200010,1000001").split(",") if r.strip().isdigit()
-}
-
-# How long a gateway row may wait for its audit record before it is classified without one.
-# ModSecurity writes the audit log after the response (phase 5), so this must be well above that delay.
 CORRELATION_TIMEOUT_S = float(os.getenv("CORRELATION_TIMEOUT_S", "5"))
 
 WAF_STATES = ("DetectionOnly", "Blocking")
@@ -51,28 +46,101 @@ METRIC_CELLS = ("TP_D", "FN_D", "FP_D", "TN_D", "TP_B", "FN_B", "FP_B", "TN_B")
 PASS_CELLS = {"TP_D", "TN_D", "TP_B", "TN_B"}
 
 
-def is_detected(waf_data: Optional[Dict[str, Any]],
-                inbound_threshold: Optional[int] = None,
-                outbound_threshold: Optional[int] = None) -> bool:
+def is_detected(
+    waf_data: Optional[Dict[str, Any]],
+    inbound_threshold: Optional[int] = None,
+    outbound_threshold: Optional[int] = None,
+) -> bool:
     """
-    A request is detected when the WAF reached a conclusion, not when a single rule added points:
-    an evaluation rule (949110/959100) or a custom rule fired, or a logged total reached the threshold.
+    Determines whether the WAF flagged the request based on batch threshold metadata
+    and presence of at least one valid (non-meta) detection rule ID.
     """
     if not waf_data:
         return False
     inbound_threshold = INBOUND_THRESHOLD if inbound_threshold is None else inbound_threshold
     outbound_threshold = OUTBOUND_THRESHOLD if outbound_threshold is None else outbound_threshold
 
-    rule_ids = set()
-    for r in waf_data.get("matched_rule_ids") or []:
-        try:
-            rule_ids.add(int(r))
-        except (TypeError, ValueError):
-            pass
-    if rule_ids & DETECTION_RULE_IDS:
-        return True
-    return ((waf_data.get("inbound_score") or 0) >= inbound_threshold
-            or (waf_data.get("outbound_score") or 0) >= outbound_threshold)
+    has_valid_rule = any(is_valid_detection_rule(r) for r in (waf_data.get("matched_rule_ids") or []))
+    if not has_valid_rule:
+        return False
+
+    inbound_score = waf_data.get("inbound_score")
+    if inbound_score is None:
+        inbound_score = waf_data.get("anomaly_score")
+    inbound_val = int(inbound_score or 0)
+    outbound_val = int(waf_data.get("outbound_score") or 0)
+    return inbound_val >= inbound_threshold or outbound_val >= outbound_threshold
+
+
+def classify_validity(preconditions: dict, client_res: dict, waf_data: Optional[dict], state: str) -> tuple:
+    """
+    Canonical Table 5.1 Validity & Inconclusive classifier.
+    Returns (validity_code, is_valid, reason).
+    """
+    if not preconditions.get("health_ok", False):
+        return ("E_HEALTH", False, preconditions.get("health_reason", "Pre-flight health check failed"))
+    if not client_res.get("success"):
+        return ("E_HEALTH", False, f"No HTTP response: {client_res.get('error')}")
+
+    if not preconditions.get("fixture_verified", False):
+        return ("E_FIXTURE", False, preconditions.get("fixture_reason", "Post-reset fixture assertion failed"))
+
+    if state in WAF_STATES:
+        if not preconditions.get("mode_verified", False):
+            return ("E_MODE", False, preconditions.get("mode_reason", "WAF mode canary deviated"))
+
+        engine = (waf_data or {}).get("waf_engine_mode")
+        if engine and engine != EXPECTED_ENGINE[state]:
+            return (
+                "E_MODE",
+                False,
+                f"Audit record engine is '{engine}', expected '{EXPECTED_ENGINE[state]}' for {state}",
+            )
+
+        if not (waf_data or {}).get("found") and not preconditions.get("seen_by_app", False):
+            return ("E_CORRELATION", False, "Correlation ID found neither in WAF audit log nor app log")
+
+    if state in WAF_STATES:
+        waf = waf_data or {}
+        if client_res.get("status_code") == 403 and not confirmed_block(state, waf, client_res):
+            return ("I_UNATTRIBUTED", False, "HTTP 403 without verified WAF action")
+        if not waf.get("found"):
+            return ("E_CORRELATION", False, "No audit record for request")
+        if not engine:
+            return ("E_MODE", False, "Missing audit engine mode")
+
+    return ("VALID", True, "All validation assertions satisfied")
+
+
+def confirmed_block(state, waf, client):
+    return (state == "Blocking" and client.get("status_code") == 403
+            and waf.get("waf_engine_mode") == "Enabled" and waf.get("detected") is True
+            and waf.get("disruptive_action") == "block" and waf.get("waf_http_code") == 403)
+
+
+def assign_metric_cell(state, label, waf_data, client_res, backend_effect=None):
+    """Return no cell for unverified outcomes. Use correlate_event for the reason."""
+    waf = waf_data or {}
+    malicious = label == "malicious"
+    if label not in {"malicious", "benign", "edge"} or not isinstance(backend_effect, bool):
+        return None
+    if state == "Direct-to-App":
+        return "BASELINE" if malicious == backend_effect else None
+    if state not in WAF_STATES or waf.get("waf_engine_mode") != EXPECTED_ENGINE[state]:
+        return None
+    if client_res.get("status_code") == 403:
+        if not confirmed_block(state, waf, client_res):
+            return None
+        if malicious:
+            return "FN_B_STAR" if backend_effect else "TP_B"
+        return "FP_B" if not backend_effect else None
+    if malicious != backend_effect or waf.get("disruptive_action") == "block":
+        return None
+    if state == "Blocking":
+        return "FN_B" if malicious else "TN_B"
+    if malicious:
+        return "TP_D" if waf.get("detected") else "FN_D"
+    return "FP_D" if waf.get("detected") else "TN_D"
 
 
 def _result(correlation_id, state, label, validity, invalid_reason, verdict, metric_cell,
@@ -85,7 +153,7 @@ def _result(correlation_id, state, label, validity, invalid_reason, verdict, met
         "inbound_score": waf.get("inbound_score", 0) or 0,
         "disruptive_action": (waf.get("disruptive_action") or "none").lower(),
         "detected": bool(detected),
-        "backend_effect": bool(backend_effect),
+        "backend_effect": backend_effect,
         "oracle_observation": oracle_observation,
         "validity": validity,
         "invalid_reason": invalid_reason,
@@ -104,17 +172,12 @@ def correlate_event(
 ) -> Dict[str, Any]:
     """
     Classification Function for one run.
-      client_data : correlation_id, label, client_status, validity/invalid_reason set by the runner
-                    (E_HEALTH, E_FIXTURE, E_MODE), app_received (True/False/None = not checked)
-      waf_data    : parsed audit record, or None when the WAF logged nothing for this request
-      oracle_data : backend_effect, oracle_observation
-    Validity checks run in the same order as runner/oracle/validity_oracle.py.
     """
     correlation_id = client_data.get("correlation_id")
-    label = (client_data.get("label") or "malicious").lower()
+    label = (client_data.get("label") or "").lower()
     client_status = client_data.get("client_status")
     oracle = oracle_data or {}
-    backend_effect = bool(oracle.get("backend_effect", False))
+    backend_effect = oracle.get("backend_effect") if not oracle.get("error") else None
     observation = oracle.get("oracle_observation")
     detected = is_detected(waf_data, inbound_threshold, outbound_threshold) if state in WAF_STATES else False
 
@@ -123,67 +186,44 @@ def correlate_event(
         return _result(correlation_id, state, label, code, reason, verdict, None,
                        detected, backend_effect, waf_data, observation)
 
-    # 0. No join key: nothing can be attributed to this run
     if not correlation_id:
         return excluded("E_CORRELATION", "Missing correlation_id from test probe transaction")
 
-    # 1-2. Preconditions measured by the runner (health, fixture, mode canary) are kept as they are
     runner_validity = client_data.get("validity")
     if runner_validity and runner_validity != "VALID":
         return excluded(runner_validity, client_data.get("invalid_reason") or "Runner precondition failed")
 
-    # 1. No HTTP response at the client
     if client_status is None:
         return excluded("E_HEALTH", "No HTTP response recorded for this request")
 
-    # Direct-to-App: no WAF on the path; the run only confirms the label (Baseline Gate)
-    if state not in WAF_STATES:
-        if label == "malicious" and not backend_effect:
-            return _result(correlation_id, state, label, "I_BASELINE_CONFLICT",
-                           "Malicious probe had no backend effect without the WAF", "INCONCLUSIVE",
-                           "BASELINE", False, backend_effect, None, observation)
-        if label != "malicious" and backend_effect:
-            return _result(correlation_id, state, label, "I_BASELINE_CONFLICT",
-                           "Benign probe produced a backend effect without the WAF", "INCONCLUSIVE",
-                           "BASELINE", False, backend_effect, None, observation)
-        return _result(correlation_id, state, label, "VALID", None, "PASS", "BASELINE",
-                       False, backend_effect, None, observation)
-
-    # 3. The audit record states which engine processed the request; it must match the state
-    engine = (waf_data or {}).get("waf_engine_mode")
-    if engine and engine != EXPECTED_ENGINE[state]:
-        return excluded("E_MODE", f"Audit record engine is '{engine}', expected '{EXPECTED_ENGINE[state]}' for {state}")
-
-    # 4. Correlation: no audit record is normal for a clean request (SecAuditEngine RelevantOnly),
-    #    but the request must have been seen somewhere
-    if not waf_data and client_data.get("app_received") is False:
-        return excluded("E_CORRELATION", "Correlation ID found neither in WAF audit log nor app log")
-
-    # 5. A denial the WAF evidence does not explain
-    if client_status == 403 and not detected:
-        return excluded("I_UNATTRIBUTED", "HTTP 403 received without attributable WAF detection")
-
-    malicious = label == "malicious"
-    if state == "DetectionOnly":
-        if malicious:
-            cell = "TP_D" if detected else "FN_D"
-        else:
-            cell = "FP_D" if detected else "TN_D"
-    else:
-        blocked = detected and client_status == 403
-        if malicious:
-            cell = "TP_B" if blocked else "FN_B"
-        else:
-            cell = "FP_B" if blocked else "TN_B"
-
+    if state not in (*WAF_STATES, "Direct-to-App") or label not in ("malicious", "benign", "edge"):
+        return excluded("E_INPUT", "Unknown state or label")
+    if not isinstance(client_status, int) or not 100 <= client_status < 500:
+        return excluded("E_HEALTH", "Invalid response or server error")
+    if any(x.get("correlation_id") not in (None, correlation_id) for x in (waf_data or {}, oracle)):
+        return excluded("E_CORRELATION", "Evidence ID mismatch")
+    waf_ctx = dict(waf_data or {}, detected=detected)
+    client = {"status_code": client_status}
+    if state in WAF_STATES:
+        if not waf_data or waf_data.get("found") is False:
+            return excluded("I_UNATTRIBUTED" if client_status == 403 else "E_CORRELATION", "No audit record")
+        if waf_ctx.get("waf_engine_mode") != EXPECTED_ENGINE[state]:
+            return excluded("E_MODE", "Missing or mismatched engine")
+        if waf_ctx.get("waf_http_code") != client_status:
+            return excluded("E_CORRELATION", "Audit and client status differ")
+        if client_status == 403 and not confirmed_block(state, waf_ctx, client):
+            return excluded("I_UNATTRIBUTED", "HTTP 403 without confirmed deny")
+        if client_status != 403 and waf_ctx.get("disruptive_action") == "block":
+            return excluded("I_UNATTRIBUTED", "Audit action conflicts with response")
+    if not isinstance(backend_effect, bool):
+        return excluded("I_ORACLE", "Backend effect unknown")
+    cell = assign_metric_cell(state, label, waf_ctx, client, backend_effect)
+    if not cell:
+        return excluded("I_BASELINE_CONFLICT", "Backend effect inconsistent with baseline")
     return _result(correlation_id, state, label, "VALID", None,
-                   "PASS" if cell in PASS_CELLS else "FAIL", cell,
+                   "PASS" if cell == "BASELINE" or cell in PASS_CELLS else "FAIL", cell,
                    detected, backend_effect, waf_data, observation)
 
-
-# ---------------------------------------------------------------------------
-# Stage 3: join a database row with its staged audit record
-# ---------------------------------------------------------------------------
 
 def row_to_inputs(row: Dict[str, Any]) -> tuple:
     """Splits a joined normalized_events row into (client_data, waf_data, oracle_data, state)."""
@@ -201,10 +241,6 @@ def row_to_inputs(row: Dict[str, Any]) -> tuple:
 
 
 def correlate_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Classifies one joined row. Before the first correlation, validity/invalid_reason still hold
-    what the runner wrote; afterwards the runner's values live in runner_validity/runner_invalid_reason.
-    """
     if row.get("correlated_at") is None:
         row = dict(row, runner_validity=row.get("validity"), runner_invalid_reason=row.get("invalid_reason"))
     return correlate_event(*row_to_inputs(row))
@@ -214,9 +250,8 @@ def correlate_and_save(
     client_data: Dict[str, Any],
     waf_data: Optional[Dict[str, Any]],
     oracle_data: Optional[Dict[str, Any]],
-    state: str
+    state: str,
 ) -> Dict[str, Any]:
-    """Performs 3-tier correlation and directly updates the database record."""
     result = correlate_event(client_data, waf_data, oracle_data, state)
     corr_id = result.get("correlation_id")
     if corr_id and db is not None:
@@ -228,17 +263,12 @@ def correlate_and_save(
 
 
 def _copy_staged_telemetry(row: Dict[str, Any]) -> None:
-    """The audit record can be staged before the runner inserts its row; copy it over once both exist."""
     staged = row.get("waf_parsed")
     if staged and row.get("raw_log_ref") != staged.get("raw_log_ref"):
         db.update_waf_telemetry(row["correlation_id"], staged)
 
 
 def correlate_one(correlation_id: str) -> Optional[Dict[str, Any]]:
-    """
-    Re-classifies one row as soon as its audit record arrives.
-    Also corrects a row that timed out earlier and was classified without its (late) record.
-    """
     row = db.fetch_joined_event(correlation_id)
     if not row:
         return None
@@ -249,11 +279,6 @@ def correlate_one(correlation_id: str) -> Optional[Dict[str, Any]]:
 
 
 def run_correlation_pass(timeout_s: Optional[float] = None, limit: int = 500) -> int:
-    """
-    Classifies every pending row that is ready: its audit record has been staged,
-    or it waited longer than timeout_s (default CORRELATION_TIMEOUT_S) without one.
-    Returns the number of rows written.
-    """
     if timeout_s is None:
         timeout_s = CORRELATION_TIMEOUT_S
     done = 0
@@ -265,16 +290,7 @@ def run_correlation_pass(timeout_s: Optional[float] = None, limit: int = 500) ->
     return done
 
 
-# ---------------------------------------------------------------------------
-# Stage 4 (batch level): Baseline Gate and Table 4.6 metrics
-# ---------------------------------------------------------------------------
-
 def apply_baseline_gate(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    A case whose Direct-to-App runs do not behave as its label says cannot measure the WAF:
-    every valid gateway run of that case becomes I_BASELINE_CONFLICT. Returns the rows it changed.
-    Runs per batch, after all repetitions exist (same rule as runner/report.py).
-    """
     direct: Dict[tuple, List[Dict[str, Any]]] = {}
     for e in events:
         if e.get("state") == "Direct-to-App":
@@ -287,7 +303,8 @@ def apply_baseline_gate(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
         runs = direct.get(key, [])
         if not runs:
-            continue   # Direct-to-App not run in this batch: nothing to gate on
+            failed[key] = "No Direct-to-App observations"
+            continue
         if any(r.get("validity") not in ("VALID", "I_BASELINE_CONFLICT") for r in runs):
             failed[key] = "Direct-to-App run invalid"
         elif any(r.get("validity") == "I_BASELINE_CONFLICT" for r in runs):
@@ -310,16 +327,13 @@ def _rate(num: int, den: int):
 def calculate_batch_metrics(
     events: Iterable[Dict[str, Any]],
     batch_id: str = "batch_default",
-    config_revision: str = "C0"
+    config_revision: str = "C0",
 ) -> Dict[str, Any]:
-    """
-    Aggregated KPIs (Table 4.6) over gateway runs. Only VALID runs enter the rates;
-    E_* runs count as invalid and I_* runs as inconclusive.
-    """
     gateway = [e for e in events if e.get("state") in WAF_STATES]
-    valid = [e for e in gateway if e.get("validity") == "VALID"]
+    valid = [e for e in gateway if e.get("validity") == "VALID" and e.get("metric_cell") in (*METRIC_CELLS, "FN_B_STAR")]
     c = {cell: sum(1 for e in valid if e.get("metric_cell") == cell) for cell in METRIC_CELLS}
 
+    c["FN_B"] += sum(e.get("metric_cell") == "FN_B_STAR" for e in valid)
     return {
         "batch_id": batch_id,
         "config_revision": config_revision,
@@ -337,10 +351,6 @@ def calculate_batch_metrics(
 
 
 def finalize_batch(batch_id: str, config_revision: str = "C0") -> Dict[str, Any]:
-    """
-    End-of-batch step: classify what is still pending, apply the Baseline Gate,
-    then store the batch KPIs in evaluation_metrics.
-    """
     run_correlation_pass(timeout_s=0, limit=100000)
     events = db.fetch_batch_events(batch_id)
     for e in apply_baseline_gate(events):
@@ -349,10 +359,6 @@ def finalize_batch(batch_id: str, config_revision: str = "C0") -> Dict[str, Any]
     db.save_batch_metrics(metrics)
     return metrics
 
-
-# ---------------------------------------------------------------------------
-# Offline verification of the Classification Function
-# ---------------------------------------------------------------------------
 
 def _waf(rule_ids, inbound=0, engine="DetectionOnly", action="allow", outbound=0):
     return {"waf_txn_id": "tx", "matched_rule_ids": rule_ids, "inbound_score": inbound,
@@ -369,9 +375,9 @@ def run_correlation_test_suite():
     sqli_block = _waf([942100, 949110], 10, "Enabled", "block")
     cases = [
         ("SQLi blocked", {"label": "malicious", "client_status": 403}, sqli_block, False, B, "TP_B", "VALID"),
-        ("SQLi bypass, no audit record", {"label": "malicious", "client_status": 200}, None, True, B, "FN_B", "VALID"),
+        ("SQLi bypass, no audit record", {"label": "malicious", "client_status": 200}, None, True, B, None, "E_CORRELATION"),
         ("Detected but not blocked (custom rule, 200)", {"label": "malicious", "client_status": 200},
-         _waf([200001], 0, "Enabled"), True, B, "FN_B", "VALID"),
+         _waf([1000001], 5, "Enabled"), True, B, "FN_B", "VALID"),
         ("XSS detected in DetectionOnly", {"label": "malicious", "client_status": 200},
          _waf([941100, 949110], 15), True, D, "TP_D", "VALID"),
         ("Score below threshold is not detection", {"label": "malicious", "client_status": 200},
@@ -381,8 +387,8 @@ def run_correlation_test_suite():
         ("Benign blocked (Blocking)", {"label": "benign", "client_status": 403},
          _waf([942100, 949110], 5, "Enabled", "block"), False, B, "FP_B", "VALID"),
         ("Benign clean, no audit record (RelevantOnly)", {"label": "benign", "client_status": 200},
-         None, False, B, "TN_B", "VALID"),
-        ("Benign clean, edge label", {"label": "edge", "client_status": 500}, None, False, D, "TN_D", "VALID"),
+         None, False, B, None, "E_CORRELATION"),
+        ("Benign clean, edge label", {"label": "edge", "client_status": 500}, None, False, D, None, "E_HEALTH"),
         ("403 without WAF evidence", {"label": "malicious", "client_status": 403}, None, False, B, None, "I_UNATTRIBUTED"),
         ("Audit record from the wrong engine", {"label": "malicious", "client_status": 200},
          _waf([942100, 949110], 10, "DetectionOnly"), False, B, None, "E_MODE"),
@@ -394,7 +400,7 @@ def run_correlation_test_suite():
         ("Baseline: attack works without WAF", {"label": "malicious", "client_status": 200},
          None, True, "Direct-to-App", "BASELINE", "VALID"),
         ("Baseline: attack has no effect", {"label": "malicious", "client_status": 200},
-         None, False, "Direct-to-App", "BASELINE", "I_BASELINE_CONFLICT"),
+         None, False, "Direct-to-App", None, "I_BASELINE_CONFLICT"),
     ]
 
     print(f"{'Scenario':<46} | {'State':<13} | {'Cell':<8} | Validity")
@@ -402,6 +408,8 @@ def run_correlation_test_suite():
     results = []
     for i, (name, client, waf, effect, state, cell, validity) in enumerate(cases):
         client = dict(client, correlation_id=f"c-{i:03d}")
+        if waf:
+            waf = dict(waf, waf_http_code=client["client_status"])
         res = correlate_event(client, waf, {"backend_effect": effect}, state)
         res["batch_id"], res["case_id"] = "b1", f"CASE-{i:03d}"
         results.append(res)
@@ -412,7 +420,6 @@ def run_correlation_test_suite():
     missing_id = correlate_event({"label": "benign", "client_status": 200}, None, None, D)
     assert missing_id["validity"] == "E_CORRELATION"
 
-    # Baseline Gate: one case, Direct-to-App fails -> its gateway runs become I_BASELINE_CONFLICT
     gate_rows = [
         {"batch_id": "b2", "case_id": "X", "state": "Direct-to-App", "validity": "I_BASELINE_CONFLICT",
          "invalid_reason": "no effect", "correlation_id": "g1"},
@@ -432,9 +439,9 @@ def run_correlation_test_suite():
           f"invalid {m['total_invalid']}, inconclusive {m['total_inconclusive']}")
     print(f"  DR {m['detection_rate']}%  BR {m['blocking_rate']}%  "
           f"FPR_D {m['detection_fpr']}%  FPR_B {m['blocking_fpr']}%")
-    assert (m["tp_d"], m["fn_d"], m["fp_d"], m["tn_d"]) == (1, 1, 1, 1)
-    assert (m["tp_b"], m["fn_b"], m["fp_b"], m["tn_b"]) == (1, 2, 1, 1)
-    assert m["detection_rate"] == 50.0 and m["blocking_rate"] == 33.33
+    assert (m["tp_d"], m["fn_d"], m["fp_d"], m["tn_d"]) == (1, 1, 1, 0)
+    assert (m["tp_b"], m["fn_b"], m["fp_b"], m["tn_b"]) == (1, 1, 1, 0)
+    assert m["detection_rate"] == 50.0 and m["blocking_rate"] == 50.0
     print("=" * 78)
     print("[SUCCESS] Classification Function and metrics verified")
     print("=" * 78)

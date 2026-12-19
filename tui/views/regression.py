@@ -12,12 +12,12 @@ Adheres strictly to document/wafbench_agent_tui_guide.md and AGENTS.md.
 
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from rich.panel import Panel
 from rich.table import Table
 from textual.app import ComposeResult
-from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.containers import Horizontal, ScrollableContainer
 from textual.widgets import Button, Label, Static
 
 # Ensure WAF_USTH is on sys.path
@@ -225,7 +225,7 @@ class RegressionView(ScrollableContainer):
 
     def compose(self) -> ComposeResult:
         banner = (
-            "[bold bright_white][VIEW 4: C0 BASELINE VS C1 EXCLUSIONS REGRESSION & FP TUNING MATRIX][/bold bright_white]"
+            "[bold bright_white][ILLUSTRATIVE EXAMPLES ONLY · NOT MEASURED][/bold bright_white]"
         )
         yield Label(banner, id="regression-header")
 
@@ -243,7 +243,7 @@ class RegressionView(ScrollableContainer):
 
     def _render_regression_table(self) -> Table:
         t = Table(
-            title="Table 4.4 — C0 Baseline vs C1 Exclusions Empirical Comparison Matrix",
+            title="Illustrative comparison · excluded from all measurements",
             title_justify="left",
             box=DEFAULT_BOX,
             expand=True,
@@ -277,19 +277,11 @@ class RegressionView(ScrollableContainer):
         grid.add_column(ratio=2)
         grid.add_column(ratio=1)
 
-        summary_text = (
-            "[bold]Tuning Evaluation Protocol (Section 4.4 & 4.6.3):[/bold]\n"
-            "• [bold green][TUNED][/bold green]: Legitimate apostrophes in names (O'Brien, O'Reilly, d'angelo)\n"
-            "  no longer breach inbound anomaly threshold (Score 5 -> 0, [FAIL: FP_B] -> [PASS: TN_B]).\n"
-            "• [bold cyan][PRESERVED TP][/bold cyan]: True malicious injections (SQLi, XSS, LFI, SSRF)\n"
-            "  remain 100% detected and blocked (Inbound Score >= 5, [PASS: TP_B]).\n"
-            "• [bold cyan][FROZEN HOLDOUT][/bold cyan]: Preregistered holdout suite verified with zero\n"
-            "  training contamination."
-        )
+        summary_text = "These static examples are excluded from all metrics. Use paired, measured batches for conclusions."
 
         grid.add_row(
-            Panel(escaped_conf, title="[bold]ACTIVE EXCLUSIONS CONFIG (exclusions.conf)[/bold]", box=DEFAULT_BOX),
-            Panel(summary_text, title="[bold]EMPIRICAL TUNING VERIFICATION SUMMARY[/bold]", box=DEFAULT_BOX),
+            Panel(escaped_conf, title="[bold]REFERENCE CONFIG · UNVERIFIED[/bold]", box=DEFAULT_BOX),
+            Panel(summary_text, title="[bold]ILLUSTRATION[/bold]", box=DEFAULT_BOX),
         )
 
         return Panel(

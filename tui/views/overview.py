@@ -15,10 +15,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from rich.panel import Panel
-from rich.table import Table
 from textual.app import ComposeResult
-from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.containers import Horizontal, ScrollableContainer
 from textual.widgets import Button, Label, Static
 
 # Ensure WAF_USTH is on sys.path
@@ -27,8 +25,6 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from tui.renderables import build_metrics_summary_panel, build_three_state_table
-from tui.sanitizers import safe_str
-from tui.theme import DEFAULT_BOX
 
 
 def load_corpus_cases(cases_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -83,7 +79,7 @@ def get_default_metrics_data(records: Optional[List[Dict[str, Any]]] = None) -> 
                 tn_d += 1
             elif cell == "TP_B":
                 tp_b += 1
-            elif cell == "FN_B":
+            elif cell in ("FN_B", "FN_B_STAR"):
                 fn_b += 1
             elif cell == "FP_B":
                 fp_b += 1

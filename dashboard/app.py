@@ -14,62 +14,32 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 try:
     import streamlit as st
-    import pandas as pd
     STREAMLIT_AVAILABLE = True
 except ImportError:
     STREAMLIT_AVAILABLE = False
 
 from styles import apply_academic_styling
+from data_loader import load_dashboard_data, resolve_policy_metadata
+
+
+def show_health_observations():
+    from data_loader import latest_health
+    with st.expander("Observed health requests · latest 20", expanded=True):
+        try:
+            rows = latest_health()
+        except Exception:
+            st.warning("Cannot read event-db. No live measurements available.")
+            return
+        if rows:
+            st.caption("GET /health · matching app and WAF IDs · app time excludes proxy and network. No DR or BR.")
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+        else:
+            st.info("No correlated health records yet.")
 
 
 def load_data():
-    """
-    Loads telemetry events and evaluation metrics from PostgreSQL event-db if reachable;
-    otherwise falls back automatically to sample_events.json (Demo Mode).
-    """
-    metrics_row = None
-    # 1. Attempt connection to PostgreSQL event-db
-    try:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-        conn = psycopg2.connect(
-            host=os.getenv("EVENT_DB_HOST", "localhost"),
-            port=int(os.getenv("EVENT_DB_PORT", "5432")),
-            dbname=os.getenv("EVENT_DB_NAME", "wafbench_events"),
-            user=os.getenv("EVENT_DB_USER", "telemetry_user"),
-            password=os.getenv("EVENT_DB_PASSWORD", "telemetry_secret_pass"),
-            cursor_factory=RealDictCursor,
-            connect_timeout=2
-        )
-        query = "SELECT * FROM normalized_events ORDER BY id DESC LIMIT 500;"
-        import pandas as pd
-        df = pd.read_sql(query, conn)
-        
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM evaluation_metrics ORDER BY id DESC LIMIT 1;")
-            metrics_row = cur.fetchone()
-            cur.close()
-        except Exception:
-            pass
-
-        conn.close()
-        if df is not None and not df.empty:
-            return df, False, metrics_row  # Live stream from PostgreSQL
-    except Exception:
-        pass
-
-    # 2. Resilient Fallback to sample_events.json (Demo Mode)
-    sample_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_events.json")
-    if os.path.exists(sample_file):
-        with open(sample_file, "r", encoding="utf-8") as f:
-            records = json.load(f)
-        if STREAMLIT_AVAILABLE:
-            import pandas as pd
-            return pd.DataFrame(records), True, None  # Fallback Demo Data
-        return records, True, None
-
-    return None, False, None
+    """Loads telemetry events and evaluation metrics via shared data_loader."""
+    return load_dashboard_data(ascending=False)
 
 
 def render_streamlit_dashboard():
@@ -90,13 +60,14 @@ def render_streamlit_dashboard():
     else:
         df, is_demo, metrics_cfg = data_res, True, None
 
-    # Dynamic Profile Resolution
-    config_rev = (metrics_cfg.get("config_revision") if metrics_cfg else None) or "C0 Baseline"
+    # Dynamic Profile & Policy Resolution
+    meta = resolve_policy_metadata(metrics_cfg)
+    config_rev = meta["config_revision"]
 
     # 1. Academic Header Bar
     badge_status = (
         '<span class="academic-badge status-demo"><span class="status-dot"></span>Demo Dataset</span>'
-        if is_demo else
+        if is_demo else '<span class="academic-badge">No benchmark batch</span>' if df is None or df.empty else
         '<span class="academic-badge status-live"><span class="status-dot"></span>Live Event-DB</span>'
     )
 
@@ -106,22 +77,27 @@ def render_streamlit_dashboard():
             WAFBench Telemetry & Evaluation Console
         </div>
         <div style="font-size: 0.9rem; opacity: 0.8;">
-            Three-tier correlated evaluation framework for Nginx 1.26 + ModSecurity v3 + OWASP Core Rule Set (CRS v4.0.0)
+            Three-tier correlated evaluation framework for Nginx + ModSecurity v3 + OWASP Core Rule Set (CRS {meta['crs_version']})
         </div>
         <div class="academic-badge-row">
             {badge_status}
-            <span class="academic-badge">Target: {config_rev}</span>
-            <span class="academic-badge">Paranoia: PL1</span>
-            <span class="academic-badge">Threshold: Inbound Score ≥ 5</span>
+            <span class="academic-badge">Target: {html.escape(config_rev)}</span>
+            <span class="academic-badge">Paranoia: PL{html.escape(meta['paranoia_level'])}</span>
+            <span class="academic-badge">Threshold: Inbound Score >= {html.escape(meta['inbound_threshold'])}</span>
             <span class="academic-badge">Stage 5: Metrics & Visualization</span>
         </div>
     </div>
     """, unsafe_allow_html=True)
 
+    if is_demo:
+        st.warning("DEMO MODE ACTIVE: PostgreSQL event-db is unreachable or empty. Displaying offline reference dataset (sample_events.json).")
+
     if df is None or df.empty:
-        st.warning("No evaluation events found. Start Docker services (`docker compose up -d`) to begin streaming.")
+        st.info("No benchmark batch available. Health checks are separate observations.")
+        show_health_observations()
         return
 
+    show_health_observations()
     # Run filter
     if "run_id" in df.columns:
         avail_runs = ["All Runs"] + sorted([str(r) for r in df["run_id"].dropna().unique() if str(r).strip()])
@@ -145,7 +121,7 @@ def render_streamlit_dashboard():
     valid_df = eval_df[(eval_df["validity"] == "VALID") & (eval_df["metric_cell"].notna()) & (eval_df["metric_cell"] != "PENDING_TELEMETRY")]
 
     tp_b = len(valid_df[valid_df["metric_cell"] == "TP_B"])
-    fn_b = len(valid_df[valid_df["metric_cell"] == "FN_B"])
+    fn_b = len(valid_df[valid_df["metric_cell"].isin(["FN_B", "FN_B_STAR"])])
     br = (tp_b / (tp_b + fn_b) * 100) if (tp_b + fn_b) > 0 else 0.0
 
     tp_d = len(valid_df[valid_df["metric_cell"] == "TP_D"])
@@ -229,9 +205,9 @@ def render_streamlit_dashboard():
         <div class="metric-card">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                 <span class="metric-title" style="margin-bottom: 0;">Blocking Rate (BR)</span>
-                <span class="academic-badge" style="font-size: 0.70rem; font-weight: 600; padding: 2px 6px; border-radius: 4px; background-color: {br_badge_bg}; color: {br_badge_color}; border: 1px solid {br_badge_border};">DR: {dr:.1f}%</span>
+                <span class="academic-badge" style="font-size: 0.70rem; font-weight: 600; padding: 2px 6px; border-radius: 4px; background-color: {br_badge_bg}; color: {br_badge_color}; border: 1px solid {br_badge_border};">DR: {format(dr, ".1f") + "%" if tp_d + fn_d else "N/A"}</span>
             </div>
-            <div class="metric-value" style="font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -0.02em;">{br:.1f}%</div>
+            <div class="metric-value" style="font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -0.02em;">{format(br, ".1f") + "%" if tp_b + fn_b else "N/A"}</div>
             <div style="width: 100%; height: 4px; background-color: #f1f5f9; border-radius: 9999px; overflow: hidden; margin: 8px 0 6px 0;">
                 <div style="width: {min(br, 100.0):.1f}%; height: 100%; background-color: {br_bar_color}; border-radius: 9999px; transition: width var(--spring-dialog);"></div>
             </div>

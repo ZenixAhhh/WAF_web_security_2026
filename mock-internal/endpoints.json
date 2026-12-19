@@ -1,0 +1,28 @@
+{
+  "sensitive_routes": {
+    "/metadata": {
+      "status": 200,
+      "content_type": "application/json",
+      "json": {
+        "service": "internal-cloud-metadata",
+        "instance_id": "i-0abcdef1234567890",
+        "iam_role": "wafbench-production-role",
+        "secret_token": "wb_secret_token_super_confidential_998877"
+      }
+    }
+  },
+  "public_routes": {
+    "/public/avatar.png": {
+      "content_type": "image/png",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    },
+    "/public/logo.png": {
+      "content_type": "image/png",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    },
+    "/public/favicon.ico": {
+      "content_type": "image/x-icon",
+      "base64": "AAABAAEAAQEAAAEAIAAwAAAAFgAAACgAAAABAAAAAgAAAAEAIAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  }
+}

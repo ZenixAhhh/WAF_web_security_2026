@@ -1,3 +1,4 @@
+import html
 import streamlit as st
 import os
 import sys
@@ -6,10 +7,8 @@ import pandas as pd
 
 # Import shared styling
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-try:
-    from styles import apply_academic_styling
-except ImportError:
-    apply_academic_styling = lambda: None
+from styles import apply_academic_styling
+from data_loader import load_dashboard_data, resolve_policy_metadata
 
 st.set_page_config(
     page_title="Evidence Viewer - WAFBench",
@@ -361,39 +360,9 @@ st.markdown("""
 # Data Loading (PostgreSQL event-db with transparent sample_events.json fallback)
 # ------------------------------------------------------------------------------
 def load_data():
-    """
-    Loads telemetry records from PostgreSQL event-db if reachable,
-    otherwise falls back to sample_events.json.
-    Preserves 100% of underlying application logic and event schemas.
-    """
-    try:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-        conn = psycopg2.connect(
-            host=os.getenv("EVENT_DB_HOST", "localhost"),
-            port=int(os.getenv("EVENT_DB_PORT", "5432")),
-            dbname=os.getenv("EVENT_DB_NAME", "wafbench_events"),
-            user=os.getenv("EVENT_DB_USER", "telemetry_user"),
-            password=os.getenv("EVENT_DB_PASSWORD", "telemetry_secret_pass"),
-            cursor_factory=RealDictCursor,
-            connect_timeout=2
-        )
-        query = "SELECT * FROM normalized_events ORDER BY id DESC LIMIT 500;"
-        df_pg = pd.read_sql(query, conn)
-        conn.close()
-        if df_pg is not None and not df_pg.empty:
-            return df_pg, False
-    except Exception:
-        pass
-
-    # Resilient fallback to sample_events.json
-    sample_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sample_events.json")
-    if os.path.exists(sample_file):
-        with open(sample_file, "r", encoding="utf-8") as f:
-            records = json.load(f)
-        return pd.DataFrame(records), True
-
-    return pd.DataFrame(), True
+    """Loads telemetry records via shared data_loader without LIMIT 500."""
+    df_pg, is_demo_mode, metrics_cfg = load_dashboard_data(ascending=False)
+    return df_pg, is_demo_mode, metrics_cfg
 
 
 # ------------------------------------------------------------------------------
@@ -493,7 +462,8 @@ def build_modsec_native_audit(r: pd.Series) -> dict:
 # ------------------------------------------------------------------------------
 # Render Evidence Viewer Dashboard
 # ------------------------------------------------------------------------------
-df, is_demo = load_data()
+df, is_demo, metrics_cfg = load_data()
+meta = resolve_policy_metadata(metrics_cfg)
 
 # Clean SVG Icons (Zero cheesy emojis)
 SVG_TERMINAL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px;"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>'
@@ -520,12 +490,15 @@ st.markdown(f"""
     <div class="ev-badge-row">
         {badge_source}
         <span class="ev-badge">{SVG_HASH} Correlation: X-Request-ID (UUIDv4)</span>
-        <span class="ev-badge">{SVG_SHIELD} Engine: OWASP CRS v4.0.0</span>
-        <span class="ev-badge">{SVG_DATABASE} Schema: Table 4.3 Normalized Events</span>
+        <span class="ev-badge">{SVG_SHIELD} Engine: OWASP CRS {html.escape(meta['crs_version'])} (PL{html.escape(meta['paranoia_level'])})</span>
+        <span class="ev-badge">{SVG_DATABASE} Target: {html.escape(meta['config_revision'])}</span>
         <span class="ev-badge">Total Loaded: {len(df)} transactions</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
+
+if is_demo:
+    st.warning("DEMO MODE ACTIVE: PostgreSQL event-db is unreachable or empty. Displaying offline reference dataset (sample_events.json).")
 
 if not df.empty:
     # --------------------------------------------------------------------------
@@ -533,7 +506,7 @@ if not df.empty:
     # --------------------------------------------------------------------------
     with st.container():
         st.markdown('<div class="ev-control-panel">', unsafe_allow_html=True)
-        
+
         # Row 1: Fast Quick Triage Filter & Search
         triage_col, search_col = st.columns([1.5, 1.5])
         triage_options = [
@@ -549,7 +522,7 @@ if not df.empty:
 
         # Row 2: Granular Filters (Family, Action, State, Run ID)
         f_col1, f_col2, f_col3, f_col4 = st.columns(4)
-        
+
         families = ["All"] + sorted(list(df["family_id"].dropna().unique()))
         sel_family = f_col1.selectbox("Filter Threat Class:", families)
 
@@ -572,15 +545,15 @@ if not df.empty:
         if "False Positives" in sel_triage:
             filtered_df = filtered_df[filtered_df["metric_cell"].isin(["FP_B", "FP_D"])]
         elif "False Negatives" in sel_triage:
-            filtered_df = filtered_df[filtered_df["metric_cell"].isin(["FN_B", "FN_D"])]
+            filtered_df = filtered_df[filtered_df["metric_cell"].isin(["FN_B", "FN_B_STAR", "FN_D"])]
         elif "True Positives" in sel_triage:
             filtered_df = filtered_df[filtered_df["metric_cell"].isin(["TP_B", "TP_D"])]
         elif "True Negatives" in sel_triage:
             filtered_df = filtered_df[filtered_df["metric_cell"].isin(["TN_B", "TN_D"])]
         elif "Inconclusive" in sel_triage:
             filtered_df = filtered_df[
-                filtered_df["verdict"].isin(["INCONCLUSIVE", "INVALID"]) | 
-                filtered_df["validity"].str.startswith("I_", na=False) | 
+                filtered_df["verdict"].isin(["INCONCLUSIVE", "INVALID"]) |
+                filtered_df["validity"].str.startswith("I_", na=False) |
                 filtered_df["validity"].str.startswith("E_", na=False)
             ]
 
@@ -634,7 +607,7 @@ if not df.empty:
         verdict_class = "status-pill-green" if verdict_str == "PASS" else ("status-pill-red" if verdict_str == "FAIL" else "status-pill-amber")
         cell_str = str(record.get('metric_cell', 'N/A'))
         cell_class = "status-pill-red" if "FP" in cell_str or "FN" in cell_str else ("status-pill-green" if "TP" in cell_str or "TN" in cell_str else "status-pill-amber")
-        
+
         st.markdown(f"""
         <div class="ev-summary-bar">
             <div class="ev-summary-item">Case: <span class="ev-summary-val">{record.get('case_id', 'N/A')}</span></div>

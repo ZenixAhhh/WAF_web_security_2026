@@ -5,20 +5,25 @@ Emulates Nginx 1.26 + ModSecurity v3 + OWASP CRS v4.0.0
 for local testing when Docker stack is not running.
 """
 
-import os
-import sys
-import json
-import time
-import uuid
-import re
+import fcntl
 import hashlib
-from datetime import datetime
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import json
+import os
+import re
+import sys
+import time
 import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = 8080
-EVENTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_events.json")
+EVENTS_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "dashboard",
+    "sample_events.json",
+)
 
 # Core CRS Detection Patterns
 SQLI_PATTERN = re.compile(
@@ -43,18 +48,24 @@ SSRF_PATTERN = re.compile(
 
 
 def record_telemetry(event):
-    """Appends evaluated event into sample_events.json for UI reflection."""
+    """Appends evaluated event into sample_events.json with exclusive file locking."""
+    lock_path = EVENTS_FILE + ".lock"
     try:
-        events = []
-        if os.path.exists(EVENTS_FILE):
-            with open(EVENTS_FILE, "r", encoding="utf-8") as f:
-                events = json.load(f)
-        event["id"] = len(events) + 1
-        events.insert(0, event)  # Insert at front for latest display
-        # Keep recent 200 events
-        events = events[:200]
-        with open(EVENTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(events, f, indent=2)
+        os.makedirs(os.path.dirname(EVENTS_FILE), exist_ok=True)
+        with open(lock_path, "w", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                events = []
+                if os.path.exists(EVENTS_FILE):
+                    with open(EVENTS_FILE, "r", encoding="utf-8") as f:
+                        events = json.load(f)
+                event["id"] = len(events) + 1
+                events.insert(0, event)
+                events = events[:200]
+                with open(EVENTS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(events, f, indent=2)
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
     except Exception as e:
         print(f"[ERROR] Failed to save telemetry: {e}", file=sys.stderr)
 
@@ -80,7 +91,7 @@ class MockWAFHandler(BaseHTTPRequestHandler):
         Returns: (blocked, rule_id, rule_name, score, family_id, variable, snippet)
         """
         combined = f"{query} {body}"
-        
+
         # 1. SSRF Check
         if endpoint == "/fetch" or "url=" in query or "url" in body:
             m = SSRF_PATTERN.search(combined)
@@ -239,8 +250,8 @@ class MockWAFHandler(BaseHTTPRequestHandler):
                 "backend_effect": False,
                 "validity": "VALID",
                 "invalid_reason": None,
-                "verdict": "PASS",
-                "metric_cell": "TP_B"
+                "verdict": "UNVERIFIED_MOCK",
+                "metric_cell": None
             }
             record_telemetry(telemetry_event)
 
@@ -274,7 +285,7 @@ class MockWAFHandler(BaseHTTPRequestHandler):
                 "correlation_id": corr_id,
                 "run_id": "run_live_local",
                 "batch_id": f"batch_{datetime.now().strftime('%Y%m%d')}",
-                "case_id": f"LIVE-BENIGN-001",
+                "case_id": "LIVE-BENIGN-001",
                 "family_id": family_id,
                 "label": "benign",
                 "state": "Blocking",
@@ -303,8 +314,8 @@ class MockWAFHandler(BaseHTTPRequestHandler):
                 "backend_effect": True,
                 "validity": "VALID",
                 "invalid_reason": None,
-                "verdict": "PASS",
-                "metric_cell": "TN_B"
+                "verdict": "UNVERIFIED_MOCK",
+                "metric_cell": None
             }
             record_telemetry(telemetry_event)
 

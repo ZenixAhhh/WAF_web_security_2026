@@ -116,6 +116,7 @@ function generateSessionToken(username, role) {
     sub: username,
     role: role || 'viewer',
     iat: Math.floor(Date.now() / 1000),
+    jti: crypto.randomBytes(8).toString('hex'),
   };
   return signToken(payload);
 }

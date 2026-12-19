@@ -7,7 +7,19 @@ Metrics Calculation, PostgreSQL Event-DB Sync & Comparable Benchmark Report
 import argparse
 import math
 import os
+import sys
 import pandas as pd
+
+_RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_DIR = os.path.dirname(_RUNNER_DIR)
+if _REPO_DIR not in sys.path:
+    sys.path.insert(0, _REPO_DIR)
+
+try:
+    from telemetry.env_loader import apply_dotenv_defaults
+    apply_dotenv_defaults()
+except ImportError:
+    pass
 
 try:
     import psycopg2
@@ -95,8 +107,22 @@ def load_events_from_db(batch_id: str = None, run_id: str = None) -> list:
     return rows
 
 
-def save_metrics_to_db(metrics: dict, batch_id: str, config_revision: str = "C0", regression_pass_rate=None) -> int:
-    """Persists computed batch metrics into PostgreSQL evaluation_metrics table."""
+def save_metrics_to_db(
+    metrics: dict,
+    batch_id: str,
+    config_revision: str = "C0",
+    regression_pass_rate=None,
+    paranoia_level: int = None,
+    inbound_threshold: int = None,
+    outbound_threshold: int = None,
+    crs_version: str = None,
+) -> int:
+    """Persists computed batch metrics and config metadata into PostgreSQL evaluation_metrics table."""
+    pl = int(paranoia_level if paranoia_level is not None else os.getenv("CRS_PARANOIA_LEVEL", "1"))
+    in_thresh = int(inbound_threshold if inbound_threshold is not None else os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
+    out_thresh = int(outbound_threshold if outbound_threshold is not None else os.getenv("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4"))
+    crs_ver = str(crs_version or os.getenv("CRS_VERSION", "unknown"))
+
     conn = _get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -105,6 +131,10 @@ def save_metrics_to_db(metrics: dict, batch_id: str, config_revision: str = "C0"
                 INSERT INTO evaluation_metrics (
                     batch_id,
                     config_revision,
+                    paranoia_level,
+                    inbound_threshold,
+                    outbound_threshold,
+                    crs_version,
                     total_attempted,
                     total_evaluable,
                     total_invalid,
@@ -115,9 +145,13 @@ def save_metrics_to_db(metrics: dict, batch_id: str, config_revision: str = "C0"
                     blocking_fpr,
                     regression_pass_rate
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (batch_id) DO UPDATE SET
                     config_revision = EXCLUDED.config_revision,
+                    paranoia_level = EXCLUDED.paranoia_level,
+                    inbound_threshold = EXCLUDED.inbound_threshold,
+                    outbound_threshold = EXCLUDED.outbound_threshold,
+                    crs_version = EXCLUDED.crs_version,
                     total_attempted = EXCLUDED.total_attempted,
                     total_evaluable = EXCLUDED.total_evaluable,
                     total_invalid = EXCLUDED.total_invalid,
@@ -132,6 +166,10 @@ def save_metrics_to_db(metrics: dict, batch_id: str, config_revision: str = "C0"
                 (
                     batch_id,
                     config_revision,
+                    pl,
+                    in_thresh,
+                    out_thresh,
+                    crs_ver,
                     int(metrics.get("attempted", 0)),
                     int(metrics.get("valid", 0)),
                     int(metrics.get("invalid", 0)),
@@ -181,7 +219,7 @@ def generate_cumulative_time_series(results: list) -> pd.DataFrame:
     if df.empty or "metric_cell" not in df.columns:
         return pd.DataFrame()
 
-    waf_df = df[df["state"] != "Direct-to-App"].copy().reset_index(drop=True)
+    waf_df = df[(df["state"] != "Direct-to-App") & (df["validity"] == "VALID")].copy().reset_index(drop=True)
     if waf_df.empty:
         return pd.DataFrame()
 
@@ -189,7 +227,7 @@ def generate_cumulative_time_series(results: list) -> pd.DataFrame:
     waf_df["is_tp_d"] = (waf_df["metric_cell"] == "TP_D").astype(int)
     waf_df["is_fn_d"] = (waf_df["metric_cell"] == "FN_D").astype(int)
     waf_df["is_tp_b"] = (waf_df["metric_cell"] == "TP_B").astype(int)
-    waf_df["is_fn_b"] = (waf_df["metric_cell"] == "FN_B").astype(int)
+    waf_df["is_fn_b"] = (waf_df["metric_cell"].isin(["FN_B", "FN_B_STAR"])).astype(int)
     waf_df["is_fp_b"] = (waf_df["metric_cell"] == "FP_B").astype(int)
     waf_df["is_tn_b"] = (waf_df["metric_cell"] == "TN_B").astype(int)
 
@@ -204,9 +242,9 @@ def generate_cumulative_time_series(results: list) -> pd.DataFrame:
     b_denom = waf_df["cum_tp_b"] + waf_df["cum_fn_b"]
     fp_denom = waf_df["cum_fp_b"] + waf_df["cum_tn_b"]
 
-    waf_df["cum_dr"] = (waf_df["cum_tp_d"] / d_denom.replace(0, float("nan")) * 100).ffill().fillna(100.0)
-    waf_df["cum_br"] = (waf_df["cum_tp_b"] / b_denom.replace(0, float("nan")) * 100).ffill().fillna(100.0)
-    waf_df["cum_fpr"] = (waf_df["cum_fp_b"] / fp_denom.replace(0, float("nan")) * 100).ffill().fillna(0.0)
+    waf_df["cum_dr"] = (waf_df["cum_tp_d"] / d_denom.replace(0, float("nan")) * 100).ffill()
+    waf_df["cum_br"] = (waf_df["cum_tp_b"] / b_denom.replace(0, float("nan")) * 100).ffill()
+    waf_df["cum_fpr"] = (waf_df["cum_fp_b"] / fp_denom.replace(0, float("nan")) * 100).ffill()
 
     return waf_df
 
@@ -221,6 +259,8 @@ def baseline_ok(case_runs: pd.DataFrame, case: dict) -> tuple:
     if (case_runs["validity"] != "VALID").any():
         return False, "Direct-to-App run invalid"
 
+    if case_runs["backend_effect"].isna().any():
+        return False, "Unknown backend effect"
     expected = case.get("expected_status")
     if case["label"] == "malicious":
         if not case_runs["backend_effect"].all():
@@ -254,6 +294,7 @@ def apply_baseline_gate(results: list, cases: list) -> list:
         if r["case_id"] in failed and r["state"] != "Direct-to-App" and r["validity"] == "VALID":
             r["validity"] = "I_BASELINE_CONFLICT"
             r["invalid_reason"] = failed[r["case_id"]]
+            r["metric_cell"] = None
     return results
 
 
@@ -265,6 +306,9 @@ def mark_flaky(results: list) -> list:
             cells.setdefault((r["case_id"], r["state"]), set()).add(r["metric_cell"])
     for r in results:
         r["flaky"] = len(cells.get((r["case_id"], r["state"]), set())) > 1
+        if r["flaky"] and r["validity"] == "VALID":
+            r.update(validity="I_UNSTABLE", invalid_reason="Repeat disagreement, separate repeat batch required",
+                     observed_cell=r["metric_cell"], metric_cell=None)
     return results
 
 
@@ -280,10 +324,11 @@ def calculate_metrics(results: list) -> dict:
     waf = df[df["state"] != "Direct-to-App"]
     if "metric_cell" in waf.columns:
         waf = waf[waf["metric_cell"] != "PENDING_TELEMETRY"]
-    valid = waf[waf["validity"] == "VALID"]
+    valid = waf[(waf["validity"] == "VALID") & waf["metric_cell"].isin((*VALID_CELLS, "FN_B_STAR"))]
     count = valid["metric_cell"].value_counts().to_dict()
     c = {k: int(count.get(k, 0)) for k in VALID_CELLS}
 
+    c["FN_B"] += int(count.get("FN_B_STAR", 0))
     dr_ci = wilson_ci_95(c["TP_D"], c["TP_D"] + c["FN_D"])
     br_ci = wilson_ci_95(c["TP_B"], c["TP_B"] + c["FN_B"])
     fpr_ci = wilson_ci_95(c["FP_B"], c["FP_B"] + c["TN_B"])
@@ -460,7 +505,8 @@ def print_summary(metrics: dict, summary: pd.DataFrame, latency: dict = None):
     print("Per state / family (rate = DR or BR, fpr = FPR_D or FPR_B)")
     print(summary.to_string(index=False))
     print("-" * 70)
-    fmt = lambda v: "n/a" if v is None else f"{v}%"
+    def fmt(v):
+        return "n/a" if v is None else f"{v}%"
     print(f"DR    = {fmt(metrics.get('detection_rate'))}   (TP_D {metrics.get('tp_d')} / FN_D {metrics.get('fn_d')})")
     print(f"BR    = {fmt(metrics.get('blocking_rate'))}   (TP_B {metrics.get('tp_b')} / FN_B {metrics.get('fn_b')})")
     print(f"FPR_D = {fmt(metrics.get('detection_fpr'))}   (FP_D {metrics.get('fp_d')} / TN_D {metrics.get('tn_d')})")
@@ -474,7 +520,8 @@ def print_summary(metrics: dict, summary: pd.DataFrame, latency: dict = None):
             extra = f", overhead p50 {st['overhead_p50_ms']:.1f} ms" if st.get("overhead_p50_ms") is not None else ""
             print(f"Latency {state:<14} p50 {st['p50_ms']:.1f} ms, p95 {st['p95_ms']:.1f} ms{extra}")
         if latency.get("reset_count"):
-            print(f"Fixture reset   p50 {latency['reset_p50_ms']:.1f} ms, max {latency['reset_max_ms']:.1f} ms")
+            gate_str = "PASS" if latency.get("reset_gate_passed", True) else f"FAIL ({latency.get('reset_violations', 0)} violations)"
+            print(f"Fixture reset   p50 {latency['reset_p50_ms']:.1f} ms, max {latency['reset_max_ms']:.1f} ms | gate={gate_str}")
     print("=" * 70)
 
 

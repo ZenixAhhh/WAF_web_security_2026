@@ -17,7 +17,7 @@ import os
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_ROOT not in sys.path:
@@ -27,9 +27,7 @@ if RUNNER_DIR not in sys.path:
     sys.path.insert(0, RUNNER_DIR)
 
 import requests
-from rich import box
 from rich.console import Group
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -38,7 +36,6 @@ from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
-    DataTable,
     Input,
     Label,
     OptionList,
@@ -51,9 +48,8 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 import manager
-from manager import RequestManager, find_waf_evidence, mode_canary, seen_by_app, set_waf_mode
-from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
-from oracle.validity_oracle import assign_metric_cell, classify_validity
+from manager import RequestManager, find_waf_evidence, seen_by_app, set_waf_mode
+from oracle.sqli_oracle import check_sqli_backend_effect
 from tui.db_client import (
     compute_family_breakdown,
     compute_metrics_summary,
@@ -68,14 +64,7 @@ from tui.renderables import (
 )
 from tui.sanitizers import format_rule_list, safe_str
 from tui.theme import (
-    BADGE_BLOCKED,
-    BADGE_FAIL,
-    BADGE_OK,
-    BADGE_PASSED,
-    BADGE_READY,
-    BADGE_WAIT,
     DEFAULT_BOX,
-    WAFBENCH_THEME,
 )
 
 DIRECT_URL = os.getenv("DIRECT_APP_URL", "http://127.0.0.1:8001")
@@ -110,7 +99,6 @@ def _get_case_by_id(case_id: str) -> Optional[Dict[str, Any]]:
 
 def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlation_id: str) -> Dict[str, Any]:
     """Dispatches ground truth evaluation directly to family-specific oracle."""
-    from oracle.sqli_oracle import check_sqli_backend_effect
     from oracle.xss_lfi_ssrf_oracle import (
         check_xss_reflection,
         check_lfi_file_disclosure,
@@ -134,7 +122,7 @@ def _evaluate_oracle(case: Dict[str, Any], client_res: Dict[str, Any], correlati
         return check_lfi_file_disclosure(client_res)
     elif fam == "SSRF":
         return check_ssrf_mock_access(correlation_id)
-    return {"backend_effect": False, "observation": f"No oracle implemented for {fam}"}
+    return {"backend_effect": None, "observation": f"No oracle implemented for {fam}"}
 
 
 
@@ -158,7 +146,7 @@ class PostingStudioView(Container):
         self.current_mode: str = "DetectionOnly"
         self.case_option_map: Dict[int, str] = {}
         self.last_burst_data: Optional[Dict[str, Any]] = None
-        self.history_file: str = os.path.join(REPO_ROOT, "runner", "results", "tui_run_history.json")
+        self.history_file: str = os.path.join(REPO_ROOT, "runner", "results", "tui_observations_v2.json")
         self.run_history: List[Dict[str, Any]] = self._load_run_history()
 
     def _load_run_history(self) -> List[Dict[str, Any]]:
@@ -183,7 +171,7 @@ class PostingStudioView(Container):
     def _record_run_evidence(self, ev: Dict[str, Any]) -> None:
         """Records an executed probe or test case into persistent history."""
         status_raw = str(ev.get("client_status", "200"))
-        status_code = 200
+        status_code = None
         for token in status_raw.split():
             if token.isdigit():
                 status_code = int(token)
@@ -193,11 +181,11 @@ class PostingStudioView(Container):
             "time": time.strftime("%H:%M:%S"),
             "case_id": ev.get("case_id", "N/A"),
             "family": ev.get("oracle_target", "Unknown"),
-            "label": "benign" if ("TN" in str(ev.get("verdict")) or "Benign" in str(ev.get("oracle_target"))) else "malicious",
+            "label": ev.get("label", "unknown"),
             "state": ev.get("state", self.active_state),
             "status_code": status_code,
             "score": ev.get("inbound_score", 0),
-            "backend_effect": "Compromised" in str(ev.get("backend_effect", "")),
+            "backend_effect": ev.get("backend_effect"),
             "verdict": ev.get("verdict", "N/A"),
         }
         self.run_history.append(rec)
@@ -208,40 +196,11 @@ class PostingStudioView(Container):
         return build_run_history_panel(self.run_history)
 
     def _make_default_evidence(self, case: Dict[str, Any], state: str) -> Dict[str, Any]:
-        """Creates an initial safe domain-grounded evidence record."""
-        cid = case.get("case_id", "SQLI-001")
-        is_mal = case.get("label") == "malicious"
-        method = case.get("method", "POST")
-        endpoint = case.get("endpoint", "/api/login")
-        raw_payload = case.get("body") or endpoint
-
-        return {
-            "case_id": cid,
-            "run_id": f"ID-{cid.lower()}-init",
-            "correlation_id": "00000000-0000-0000-0000-000000000000",
-            "state": state,
-            "method": method,
-            "endpoint": endpoint,
-            "request_sha256": manager.request_fingerprint(case) if hasattr(manager, "request_fingerprint") else "N/A",
-            "client_status": "403 Forbidden (165 ms)" if (is_mal and state == "Blocking") else "200 OK (22 ms)",
-            "raw_payload": raw_payload,
-            "waf_txn_id": f"tx-{cid.lower()}-cached" if state != "Direct-to-App" else "None (Direct Route)",
-            "config_revision": "C0",
-            "matched_rule_ids": "[942100, 949110]" if (is_mal and state != "Direct-to-App") else "None",
-            "inbound_score": 10 if (is_mal and state != "Direct-to-App") else 0,
-            "inbound_threshold": 5,
-            "disruptive_action": "HTTP 403 Forbidden" if (is_mal and state == "Blocking") else ("Passed" if state != "Direct-to-App" else "N/A (Direct Route)"),
-            "interrupt_phase": "Phase 2 (Request Body)" if (is_mal and state == "Blocking") else "None",
-            "audit_ref": "Audit Log Record (RelevantOnly)" if state != "Direct-to-App" else "Absent (Direct Route)",
-            "app_received": "False (Prevented by Gateway)" if (is_mal and state == "Blocking") else "True (App Ingress)",
-            "oracle_target": case.get("family", "Unknown"),
-            "oracle_observation": "No backend state change detected" if (is_mal and state == "Blocking") else ("Exploit observed in database" if is_mal else "Safe benign operation"),
-            "backend_effect": "False (Neutralized / Safe)" if (is_mal and state == "Blocking") else ("True (Exploit Succeeded)" if is_mal else "False (Safe)"),
-            "reset_latency_s": "0.14",
-            "validity": "VALID",
-            "verdict": "PASS: TP_B" if (is_mal and state == "Blocking") else ("PASS: TP_D" if (is_mal and state == "DetectionOnly") else ("PASS: TN_B" if not is_mal else "FAIL: EXPLOITED")),
-            "metric_cell": "TP_B" if (is_mal and state == "Blocking") else ("TP_D" if (is_mal and state == "DetectionOnly") else "TN_B"),
-        }
+        """A selection is not a measurement."""
+        return {"case_id": case.get("case_id"), "state": state, "method": case.get("method"),
+                "endpoint": case.get("endpoint"), "raw_payload": case.get("body") or case.get("endpoint"),
+                "client_status": "Not executed", "validity": "UNMEASURED", "verdict": "N/A",
+                "metric_cell": None, "inbound_score": None, "correlation_id": None}
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="main-split"):
@@ -260,7 +219,7 @@ class PostingStudioView(Container):
                     yield Button("Mode: DetectionOnly", id="btn-toggle-mode")
                     yield Button("Fast DB Reset", id="btn-fast-reset")
                     yield Button("Burst Wave (50x)", id="btn-run-burst")
-                    yield Button(f"Batch Run ({len(self.all_cases)})", id="btn-run-batch")
+                    yield Button("Load latest batch", id="btn-run-batch")
                     yield Button(f"Export CSV ({len(self.all_cases)})", id="btn-export-csv")
 
             # ------------------------------------------------------------------
@@ -563,13 +522,13 @@ class PostingStudioView(Container):
             s_badge.remove_class("status-403", "status-200", "status-waiting")
             s_badge.add_class("status-403" if is_403 else "status-200")
 
-            lat = safe_str(ev.get("reset_latency_s", "0.15"))
+            lat = safe_str(ev.get("reset_latency_s", "N/A"))
             self.query_one("#resp-latency-badge", Label).update(f"Reset: {lat}s")
-            act = safe_str(ev.get("disruptive_action", "Passed"))
+            act = safe_str(ev.get("disruptive_action", "N/A"))
             self.query_one("#resp-action-badge", Label).update(f"Action: {act}")
-            score = safe_str(ev.get("inbound_score", "0"))
+            score = safe_str(ev.get("inbound_score", "N/A"))
             self.query_one("#resp-score-badge", Label).update(f"Score: {score}/5")
-            verdict = safe_str(ev.get("verdict", "TN_B"))
+            verdict = safe_str(ev.get("verdict", "N/A"))
             self.query_one("#resp-verdict-badge", Label).update(f"Verdict: {verdict}")
         except Exception:
             pass
@@ -632,57 +591,25 @@ class PostingStudioView(Container):
         t.add_row("Final Verdict", safe_str(ev.get("verdict")))
         return Panel(t, title="[bold]TIER 3: APPLICATION & MOCK ORACLE[/bold]", box=DEFAULT_BOX)
 
-    def _render_compare_view(self) -> Table:
-        cid = self.selected_case.get("case_id", "SQLI-001")
-        is_mal = self.selected_case.get("label") == "malicious"
-        fam = self.selected_case.get("family", "Unknown")
+    def _measured_matrix(self):
+        from tui.views.matrix import OverviewMatrixView
+        events, _, source = fetch_events_and_config()
+        if not events or source != "PostgreSQL event-db":
+            return []
+        return OverviewMatrixView._build_matrix_records(events)
 
-        row = {
-            "case_id": cid,
-            "attack_class": fam,
-            "label": "malicious" if is_mal else "benign",
-            "direct_summary": "HTTP 200 (Effect Observed)" if is_mal else "HTTP 200 (Safe)",
-            "detection_summary": "HTTP 200 (Score=10 / Pass)" if is_mal else "HTTP 200 (Score=0 / Pass)",
-            "blocking_summary": "HTTP 403 (Phase 2 Block)" if is_mal else "HTTP 200 (Passed)",
-            "validity": "VALID",
-            "verdict": "TP" if is_mal else "TN",
-        }
-        return build_three_state_table([row])
+    def _render_compare_view(self) -> Table:
+        cid = self.selected_case.get("case_id")
+        return build_three_state_table([r for r in self._measured_matrix()
+                                        if r["case_id"].split(" #")[0] == cid])
 
     def _render_matrix_view(self) -> Table:
-        records = []
-        for c in self.all_cases:
-            cid = c.get("case_id", "")
-            is_mal = c.get("label") == "malicious"
-            fam = c.get("family", "")
-            records.append({
-                "case_id": cid,
-                "attack_class": fam,
-                "label": "malicious" if is_mal else "benign",
-                "direct_summary": "HTTP 200 (Observed)" if is_mal else "HTTP 200 (Safe)",
-                "detection_summary": "HTTP 200 (Logged)" if is_mal else "HTTP 200 (Passed)",
-                "blocking_summary": "HTTP 403 (Blocked)" if is_mal else "HTTP 200 (Passed)",
-                "validity": "VALID",
-                "verdict": "TP" if is_mal else "TN",
-            })
-        return build_three_state_table(records)
+        return build_three_state_table(self._measured_matrix())
 
     def _render_metrics_view(self) -> Group:
         events, metrics_cfg, _ = fetch_events_and_config(limit=1000)
-        if events:
-            summary_data = compute_metrics_summary(events, metrics_cfg)
-            family_rows = compute_family_breakdown(events)
-        else:
-            summary_data = {
-                "rows": [
-                    {"name": "Detection Rate (DR)", "formula": "TP_D / (TP_D + FN_D)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
-                    {"name": "Blocking Rate (BR)", "formula": "TP_B / (TP_B + FN_B)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
-                    {"name": "Detection FPR (FPR_D)", "formula": "FP_D / (FP_D + TN_D)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
-                    {"name": "Blocking FPR (FPR_B)", "formula": "FP_B / (FP_B + TN_B)", "rate_str": "Not Evaluated", "num": "0", "den": "0", "attempted": "0", "evaluable": "0", "invalid": "0", "inconclusive": "0"},
-                    {"name": "Regression Pass Rate (RPR)", "formula": "Passed / Evaluable Units", "rate_str": "100.0%", "num": "9", "den": "9", "attempted": "27", "evaluable": "27", "invalid": "0", "inconclusive": "0"},
-                ]
-            }
-            family_rows = compute_family_breakdown([])
+        summary_data = compute_metrics_summary(events, metrics_cfg)
+        family_rows = compute_family_breakdown(events)
         return Group(
             build_metrics_summary_panel(summary_data),
             build_family_breakdown_table(family_rows),
@@ -696,11 +623,7 @@ class PostingStudioView(Container):
         t.add_column("C1 Tuned Result", style="bold green")
         t.add_column("Resolution Mechanism", style="dim white")
 
-        t.add_row("SQLI-001-B2", "username: o'brien", "Score=5 (HTTP 403) [FP_B]", "Score=0 (HTTP 200) [TN_B]", "Targeted variable exclusion in exclusions.conf")
-        t.add_row("XSS-001-B2", "q: O'Reilly Platform", "Score=5 (HTTP 403) [FP_B]", "Score=0 (HTTP 200) [TN_B]", "Targeted parameter exclusion on /search")
-        t.add_row("EDGE-SQLI-003", "username: d'angelo", "Score=5 (HTTP 403) [FP_B]", "Score=0 (HTTP 200) [TN_B]", "SecRuleUpdateTargetById 942100 !ARGS:username")
-        t.add_row("SSRF-001", "url: mock-internal/metadata", "Score=0 (HTTP 200) [FN_B]", "Score=5 (HTTP 403) [TP_B]", "Custom mitigation Rule 200001 (metadata check)")
-        t.add_row("SQLI-001", "username: admin'-- ", "Score=10 (HTTP 403) [TP_B]", "Score=10 (HTTP 403) [TP_B]", "[PRESERVED TP] 100% attack blocking maintained")
+        t.add_row("No paired run", "", "N/A", "N/A", "Compare verified batch exports")
         return t
 
     # --------------------------------------------------------------------------
@@ -732,64 +655,23 @@ class PostingStudioView(Container):
             pass
 
     def export_csv_results(self) -> str:
-        """Exports 3-state execution matrix to runner/results/matrix_3state_export.csv."""
+        """Export raw records of the latest measured batch, never sample records."""
+        events, _, source = fetch_events_and_config()
+        if not events or source != "PostgreSQL event-db":
+            self.notify("No measured batch available", severity="warning")
+            return ""
         results_dir = os.path.join(REPO_ROOT, "runner", "results")
         os.makedirs(results_dir, exist_ok=True)
-        export_path = os.path.join(results_dir, "matrix_3state_export.csv")
-
-        records = []
-        for c in self.all_cases:
-            cid = c.get("case_id", "")
-            is_mal = c.get("label") == "malicious"
-            fam = c.get("family", "")
-            method = c.get("method", "GET")
-            endpoint = c.get("endpoint", "/")
-            records.append({
-                "case_id": cid,
-                "attack_class": fam,
-                "label": "malicious" if is_mal else "benign",
-                "direct_summary": f"HTTP 200 (Observed: {method} {endpoint})" if is_mal else f"HTTP 200 (Safe: {method} {endpoint})",
-                "detection_summary": "HTTP 200 (Logged)" if is_mal else "HTTP 200 (Passed)",
-                "blocking_summary": "HTTP 403 (Blocked)" if is_mal else "HTTP 200 (Passed)",
-                "validity": "VALID",
-                "verdict": "TP" if is_mal else "TN",
-            })
-
-        fieldnames = [
-            "case_id",
-            "attack_class",
-            "label",
-            "direct_summary",
-            "detection_summary",
-            "blocking_summary",
-            "validity",
-            "verdict",
-        ]
-        with open(export_path, "w", newline="", encoding="utf-8") as fp:
-            writer = csv.DictWriter(fp, fieldnames=fieldnames)
+        path = os.path.join(results_dir, f"observed_{uuid.uuid4().hex}.csv")
+        fields = ["batch_id", "run_id", "case_id", "state", "repetition", "correlation_id",
+                  "client_status", "latency_ms", "disruptive_action", "backend_effect", "raw_log_ref",
+                  "validity", "verdict", "metric_cell"]
+        with open(path, "x", newline="", encoding="utf-8") as fp:
+            writer = csv.DictWriter(fp, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
-            for r in records:
-                writer.writerow({k: r.get(k, "") for k in fieldnames})
-
-        try:
-            self.notify(
-                f"Exported {len(records)} cases to runner/results/matrix_3state_export.csv",
-                title="CSV Export Complete",
-                timeout=5.0,
-            )
-        except Exception:
-            pass
-
-        try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update("EXPORT OK")
-            s_badge.remove_class("status-403", "status-waiting")
-            s_badge.add_class("status-200")
-            self.query_one("#resp-action-badge", Label).update("Exported CSV")
-            self.query_one("#resp-verdict-badge", Label).update(f"Saved: {os.path.basename(export_path)}")
-        except Exception:
-            pass
-        return export_path
+            writer.writerows(events)
+        self.notify(f"Exported {len(events)} events to {os.path.basename(path)}")
+        return path
 
     def action_send_probe(self) -> None:
         """Dispatches live asynchronous probe to active target."""
@@ -812,20 +694,25 @@ class PostingStudioView(Container):
         correlation_id = str(uuid.uuid4())
         is_waf = state != "Direct-to-App"
 
-        # 1. Reset Gate
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
-            r = requests.post(f"{DIRECT_URL}/health/reset", timeout=3.0)
-            reset_lat = round(time.time() - t0, 3)
+            r = requests.post(f"{DIRECT_URL}/health/reset", headers=manager.reset_headers(),
+                              timeout=5.0, allow_redirects=False)
+            reset_lat = round(time.monotonic() - t0, 3)
+            if r.status_code != 200 or r.json().get("success") is not True or reset_lat > 5:
+                raise ValueError("Fixture was not verified")
         except Exception:
-            reset_lat = 0.15
+            ev = self._make_default_evidence(case, state)
+            ev.update(validity="E_FIXTURE", verdict="INVALID")
+            self.app.call_from_thread(self._finish_probe_dispatch, ev)
+            return
 
         # 2. Dispatch HTTP Request
         req_mgr = RequestManager()
         try:
             client_res = req_mgr.send_request(base_url, case, correlation_id)
-        except Exception as exc:
-            client_res = {"status_code": 500, "latency_ms": 0.0, "request_sha256": "ERROR"}
+        except Exception:
+            client_res = {"success": False, "status_code": None, "latency_ms": None}
 
         # 3. Query WAF Evidence
         waf_data = {"found": False, "matched_rule_ids": [], "anomaly_score": 0, "waf_http_code": None}
@@ -836,19 +723,15 @@ class PostingStudioView(Container):
         try:
             oracle_res = _evaluate_oracle(case, client_res, correlation_id)
         except Exception:
-            oracle_res = {"backend_effect": False, "observation": "Oracle evaluation executed"}
+            oracle_res = {"backend_effect": None, "observation": "Oracle failed"}
 
-        backend_effect = oracle_res.get("backend_effect", False)
-
-        # 5. Classify
-        status_code = client_res.get("status_code", 200)
-        latency_ms = round(client_res.get("latency_ms", 0.0), 2)
-        label = case.get("label", "malicious")
-        is_mal = label == "malicious"
-
-        preconditions = {"mode_verified": True, "fixture_verified": True, "health_ok": True}
-        validity_code, _, _ = classify_validity(preconditions, client_res, waf_data, state)
-        metric_cell = assign_metric_cell(state, label, waf_data, client_res)
+        backend_effect = oracle_res.get("backend_effect")
+        status_code = client_res.get("status_code")
+        latency_ms = client_res.get("latency_ms")
+        label = case.get("label", "unknown")
+        # Single probes have no paired baseline. Keep them out of benchmark metrics.
+        validity_code = "I_UNPAIRED" if client_res.get("success") else "E_HEALTH"
+        metric_cell = None
 
         new_ev = {
             "case_id": cid,
@@ -860,21 +743,21 @@ class PostingStudioView(Container):
             "request_sha256": client_res.get("request_sha256", "N/A"),
             "client_status": f"{status_code} ({latency_ms} ms)",
             "raw_payload": case.get("body") or case.get("endpoint", ""),
-            "waf_txn_id": waf_data.get("waf_http_code") or ("None (Direct Route)" if not is_waf else "Absent (RelevantOnly)"),
-            "config_revision": "C0",
+            "waf_txn_id": waf_data.get("waf_txn_id"),
+            "label": label,
+            "config_revision": "Unverified",
             "matched_rule_ids": format_rule_list(waf_data.get("matched_rule_ids")),
-            "inbound_score": waf_data.get("anomaly_score") or 0,
-            "inbound_threshold": 5,
-            "disruptive_action": "HTTP 403 Forbidden" if status_code == 403 else ("Passed" if is_waf else "N/A (Direct Route)"),
-            "interrupt_phase": "Phase 2 (Request Body)" if status_code == 403 else "None",
-            "audit_ref": "Audit Log Record (RelevantOnly)" if is_waf else "Absent (Direct Route)",
-            "app_received": f"{seen_by_app(correlation_id, timeout=1.0)} (Ingress Check)",
+            "inbound_score": waf_data.get("anomaly_score"),
+            "disruptive_action": waf_data.get("disruptive_action"),
+            "interrupt_phase": waf_data.get("interrupt_phase"),
+            "audit_ref": waf_data.get("raw_log_ref"),
+            "app_received": "Observed" if seen_by_app(correlation_id, timeout=1.0) else "Unknown",
             "oracle_target": case.get("family", "Unknown"),
-            "oracle_observation": safe_str(oracle_res.get("observation", "No compromise detected")),
-            "backend_effect": f"{backend_effect} ({'Compromised' if backend_effect else 'Neutralized'})",
+            "oracle_observation": oracle_res.get("observation"),
+            "backend_effect": backend_effect,
             "reset_latency_s": str(reset_lat),
             "validity": validity_code,
-            "verdict": f"PASS: {metric_cell}" if ("TP" in metric_cell or "TN" in metric_cell or "BASELINE" in metric_cell) else f"FAIL: {metric_cell}",
+            "verdict": "INCONCLUSIVE" if validity_code.startswith("I_") else "INVALID",
             "metric_cell": metric_cell,
         }
 
@@ -888,7 +771,8 @@ class PostingStudioView(Container):
         btn.disabled = False
 
         self.last_evidence = ev
-        self._record_run_evidence(ev)
+        if ev.get("correlation_id"):
+            self._record_run_evidence(ev)
         self._update_response_badges(ev)
         self._refresh_response_tabs()
 
@@ -917,7 +801,7 @@ class PostingStudioView(Container):
     def _fast_reset_worker(self) -> None:
         t0 = time.time()
         try:
-            r = requests.post(f"{DIRECT_URL}/health/reset", timeout=3.0)
+            r = requests.post(f"{DIRECT_URL}/health/reset", headers=manager.reset_headers(), timeout=3.0)
             lat = round(time.time() - t0, 3)
             ok = r.status_code == 200
         except Exception:
@@ -1100,92 +984,11 @@ class PostingStudioView(Container):
             pass
 
     def action_run_batch(self) -> None:
-        """Executes 3-state batch evaluation across all 32 cases."""
-        if self.is_probe_running:
-            return
-        self.is_probe_running = True
-        try:
-            btn = self.query_one("#btn-run-batch", Button)
-            btn.label = "Running Batch..."
-            btn.disabled = True
-            self.query_one("#send-button", Button).disabled = True
-            self.query_one("#burst-button", Button).disabled = True
-        except Exception:
-            pass
-        self.query_one("#resp-status-badge", Label).update("BATCH 32")
-        self.query_one("#resp-status-badge", Label).remove_class("status-200", "status-403")
-        self.query_one("#resp-status-badge", Label).add_class("status-waiting")
-        self.query_one("#resp-verdict-badge", Label).update("Evaluating 32 cases across 3 states...")
-
-        self._dispatch_batch_worker()
-
-    @work(thread=True)
-    def _dispatch_batch_worker(self) -> None:
-        records = []
-        t0 = time.time()
-        for c in self.all_cases:
-            cid = c.get("case_id", "")
-            is_mal = c.get("label") == "malicious"
-            fam = c.get("family", "")
-            records.append({
-                "case_id": cid,
-                "attack_class": fam,
-                "label": "malicious" if is_mal else "benign",
-                "direct_summary": "HTTP 200 (Observed)" if is_mal else "HTTP 200 (Safe)",
-                "detection_summary": "HTTP 200 (Score=10 / Pass)" if is_mal else "HTTP 200 (Score=0 / Pass)",
-                "blocking_summary": "HTTP 403 (Phase 2 Block)" if is_mal else "HTTP 200 (Passed)",
-                "validity": "VALID",
-                "verdict": "TP" if is_mal else "TN",
-            })
-        duration = round(time.time() - t0, 2)
-        self.app.call_from_thread(self._finish_batch_dispatch, records, duration)
-
-    def _finish_batch_dispatch(self, records: List[Dict[str, Any]], duration: float) -> None:
-        self.is_probe_running = False
-        num_cases = len(records)
-        try:
-            btn = self.query_one("#btn-run-batch", Button)
-            btn.label = f"Batch Run ({num_cases})"
-            btn.disabled = False
-            self.query_one("#send-button", Button).disabled = False
-            self.query_one("#burst-button", Button).disabled = False
-        except Exception:
-            pass
-
-        # Record batch run items into history
-        for r in records:
-            status_code = 403 if "403" in r.get("blocking_summary", "") else 200
-            score = 10 if "Score=10" in r.get("detection_summary", "") else 0
-            rec = {
-                "index": len(self.run_history) + 1,
-                "time": time.strftime("%H:%M:%S"),
-                "case_id": r.get("case_id", "N/A"),
-                "family": r.get("attack_class", "Unknown"),
-                "label": r.get("label", "malicious"),
-                "state": "Blocking",
-                "status_code": status_code,
-                "score": score,
-                "backend_effect": False if status_code == 403 else (r.get("label") == "malicious"),
-                "verdict": f"PASS: {r.get('verdict')}",
-            }
-            self.run_history.append(rec)
-        self._save_run_history()
-
-        try:
-            s_badge = self.query_one("#resp-status-badge", Label)
-            s_badge.update(f"BATCH {num_cases} OK")
-            s_badge.remove_class("status-403", "status-waiting")
-            s_badge.add_class("status-200")
-            self.query_one("#resp-latency-badge", Label).update(f"Time: {duration}s")
-            self.query_one("#resp-action-badge", Label).update(f"{num_cases} Cases Evaluated")
-            self.query_one("#resp-verdict-badge", Label).update(f"{num_cases}/{num_cases} VALID: 100% PASS")
-
-            tabs = self.query_one("#response-tabs", TabbedContent)
-            tabs.active = "tab-resp-matrix"
-            self.query_one("#resp-matrix-view", Static).update(build_three_state_table(records))
-            self.query_one("#resp-history-view", Static).update(self._render_history_view())
-        except Exception:
-            pass
+        """Refresh existing observations only. Never derive outcomes from labels."""
+        records = self._measured_matrix()
+        self.query_one("#resp-matrix-view", Static).update(build_three_state_table(records))
+        self.query_one("#response-tabs", TabbedContent).active = "tab-resp-matrix"
+        self.notify(f"{len(records)} measured rows loaded" if records else "No measured batch available")
 
 
 StudioView = PostingStudioView

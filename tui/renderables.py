@@ -618,32 +618,32 @@ def render_ascii_donut_chart(
     pct_fn = (fn / total * 100.0) if total > 0 else 0.0
 
     left_side = [
-        f" [bright_yellow]False Alarms (FP):[/]         ",
+        " [bright_yellow]False Alarms (FP):[/]         ",
         f" [bold white]{fp:>2}[/] [dim]({pct_fp:>4.1f}%)[/] ────────┐       ",
-        f"                    └───[bright_yellow]────[/]",
-        f" [bright_green]Clean Benign (TN):[/]         ",
+        "                    └───[bright_yellow]────[/]",
+        " [bright_green]Clean Benign (TN):[/]         ",
         f" [bold white]{tn:>2}[/] [dim]({pct_tn:>4.1f}%)[/] ──────────────[bright_green]─[/]",
-        f"                            ",
-        f"                            ",
+        "                            ",
+        "                            ",
     ]
 
     right_side = [
-        f"",
-        f"",
-        f"[bright_cyan]─[/]─────┐ [bright_cyan]Blocked Attacks (TP):[/]",
+        "",
+        "",
+        "[bright_cyan]─[/]─────┐ [bright_cyan]Blocked Attacks (TP):[/]",
         f"      └── [bold white]{tp}[/] [dim]({pct_tp:.1f}%)[/]",
-        f"[bright_magenta]─[/]─────┐ [bright_magenta]Missed Attacks (FN):[/]",
+        "[bright_magenta]─[/]─────┐ [bright_magenta]Missed Attacks (FN):[/]",
         f"      └── [bold white]{fn}[/] [dim]({pct_fn:.1f}%)[/]",
-        f"",
+        "",
     ]
 
     combined = []
     num_rows = max(len(donut_lines), len(left_side), len(right_side))
     for i in range(num_rows):
-        l = left_side[i] if i < len(left_side) else " " * 28
+        left = left_side[i] if i < len(left_side) else " " * 28
         d = donut_lines[i] if i < len(donut_lines) else " " * w_chars
         r = right_side[i] if i < len(right_side) else ""
-        combined.append(f"{l}{d}{r}")
+        combined.append(f"{left}{d}{r}")
 
     return Text.from_markup("\n".join(combined))
 
@@ -738,7 +738,7 @@ def render_connected_ascii_chart(
         out.append(f"{y_lines[r]} {row_str}")
 
     out.append("       └" + "─" * width)
-    out.append(f"       t=1" + " " * (width - 12) + f"t={max_t}")
+    out.append("       t=1" + " " * (width - 12) + f"t={max_t}")
     legend = "   ".join([f"[{colors.get(k, 'white')}]●─ {k}(t)[/]" for k in series_dict.keys()])
     out.append(f"  Cumulative Curves: {legend}")
     return Text.from_markup("\n".join(out))
@@ -778,124 +778,14 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
             box=DEFAULT_BOX,
         )
 
-    # 1. Compute cumulative metrics & tallies
-    dr_series: List[float] = []
-    br_series: List[float] = []
-    fpr_series: List[float] = []
-
-    tp_d = 0
-    fn_d = 0
-    tp_b = 0
-    fn_b = 0
-    fp_b = 0
-    tn_b = 0
-
-    family_stats: Dict[str, Tuple[int, int]] = {}
-
-    for i, r in enumerate(history_records):
-        label = str(r.get("label", "malicious")).lower()
-        is_mal = "mal" in label or "att" in label
-        score = int(r.get("score", 0) or 0)
-        status = int(r.get("status_code", 200) or 200)
-        fam = str(r.get("family", "Unknown"))
-
-        if is_mal:
-            if score >= 5:
-                tp_d += 1
-            else:
-                fn_d += 1
-            if status == 403:
-                tp_b += 1
-            else:
-                fn_b += 1
-            cur_hit, cur_tot = family_stats.get(fam, (0, 0))
-            family_stats[fam] = (cur_hit + (1 if status == 403 or score >= 5 else 0), cur_tot + 1)
-        else:
-            if status == 403:
-                fp_b += 1
-            else:
-                tn_b += 1
-            cur_hit, cur_tot = family_stats.get(fam, (0, 0))
-            family_stats[fam] = (cur_hit + (1 if status != 403 else 0), cur_tot + 1)
-
-        dr_val = (tp_d / (tp_d + fn_d) * 100.0) if (tp_d + fn_d) > 0 else 100.0
-        br_val = (tp_b / (tp_b + fn_b) * 100.0) if (tp_b + fn_b) > 0 else 100.0
-        fpr_val = (fp_b / (fp_b + tn_b) * 100.0) if (fp_b + tn_b) > 0 else 0.0
-
-        dr_series.append(round(dr_val, 2))
-        br_series.append(round(br_val, 2))
-        fpr_series.append(round(fpr_val, 2))
-
-    cur_dr = dr_series[-1] if dr_series else 100.0
-    cur_br = br_series[-1] if br_series else 100.0
-    cur_fpr = fpr_series[-1] if fpr_series else 0.0
-    total_runs = len(history_records)
-
-    # 2. Donut Chart with Callout Pointer Lines (matching reference dashboard)
-    donut_slices = [
-        ("Blocked Attacks (TP)", tp_b, "bright_cyan", "█"),
-        ("Clean Benign (TN)", tn_b, "bright_green", "▓"),
-        ("False Alarms (FP)", fp_b, "bright_yellow", "▒"),
-        ("Missed Attacks (FN)", fn_b, "bright_red", "░"),
-    ]
-    donut_chart = render_ascii_donut_chart(donut_slices, radius=12.0, r_inner=6.8, aspect_factor=1.042, include_callouts=True)
-
-    # 3. Top Layout: Donut Chart with Callouts + Centered Gauges
-    top_grid = Table.grid(expand=True)
-    top_grid.add_row(donut_chart)
-
-    gauges_t = Table(box=None, show_header=False, expand=True, padding=(0, 2))
-    gauges_t.add_column("DR", justify="center")
-    gauges_t.add_column("BR", justify="center")
-    gauges_t.add_column("FPR", justify="center")
-
-    gauges_t.add_row(
-        render_metric_gauge("DR (Detection)", cur_dr, "bright_cyan", width=14),
-        render_metric_gauge("BR (Blocking)", cur_br, "bright_yellow", width=14),
-        render_metric_gauge("FPR (False Alarm)", cur_fpr, "bright_red", width=14),
-    )
-
-    top_grid.add_row(Text.from_markup(""))
-    top_grid.add_row(gauges_t)
-    top_grid.add_row(
-        Text.from_markup(
-            f"\n[dim]────────────────────────────────────────────────────────────────────────────────────────────\n"
-            f"Total Executed: {total_runs} run(s)  •  Dataset Progress: Step t = 1..{total_runs}[/dim]"
-        )
-    )
-
-    donut_panel = Panel(
-        top_grid,
-        title="[bold]SECURITY VERDICT DISTRIBUTION (DASHBOARD DONUT CHART)[/bold]",
-        box=DEFAULT_BOX,
-    )
-
-    # 4. Family bars
-    bars_table = render_family_bars(family_stats)
-    family_panel = Panel(
-        bars_table,
-        title="[bold]Defense Rate Breakdown by Attack Family[/bold]",
-        box=DEFAULT_BOX,
-    )
-
-    # 5. Timeline curve chart
-    curve_text = render_connected_ascii_chart(
-        {"DR": dr_series, "BR": br_series, "FPR": fpr_series},
-        height=7,
-        width=54,
-    )
-    curve_panel = Panel(
-        curve_text,
-        title="[bold]Dynamic Cumulative Benchmark Curves (Section 2)[/bold]",
-        box=DEFAULT_BOX,
-    )
-
-    # 6. Recent runs table (last 8)
+    # History is unpaired client evidence. Rates belong to the verified batch view.
+    note = Text("Cumulative Curves require a verified batch. Standalone observations do not contribute to DR or BR.")
     recent_runs = history_records[-8:]
     history_table = Table(box=DEFAULT_BOX, expand=True, title="Recent Run Execution Log (Last 8)", show_lines=False)
     history_table.add_column("#", style="bold white", width=4)
     history_table.add_column("Time", style="dim", width=8)
     history_table.add_column("Case ID", style="bold cyan", width=14)
+    history_table.add_column("Family", width=18)
     history_table.add_column("State", width=14)
     history_table.add_column("HTTP", width=10)
     history_table.add_column("Score", width=8)
@@ -915,6 +805,7 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
             safe_str(idx),
             safe_str(tm),
             safe_str(cid),
+            safe_str(r.get("family")),
             safe_str(st),
             status_styled,
             safe_str(sc),
@@ -922,15 +813,13 @@ def build_run_history_panel(history_records: List[Dict[str, Any]] | None = None)
         )
 
     content = Group(
-        donut_panel,
-        family_panel,
-        curve_panel,
+        note,
         history_table,
     )
 
     return Panel(
         content,
-        title="[bold]HISTORICAL EXECUTION RUNS & EMPIRICAL TELEMETRY GRAPHS[/bold]",
+        title="[bold]HISTORICAL EXECUTION RUNS & TELEMETRY[/bold]",
         title_align="left",
         box=DEFAULT_BOX,
     )

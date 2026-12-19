@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from rich.panel import Panel
 from rich.syntax import Syntax
@@ -385,7 +385,7 @@ class EvidenceInspectorView(VerticalScroll):
 
             if self.sel_triage == "FP" and cell not in ("FP_B", "FP_D"):
                 continue
-            if self.sel_triage == "FN" and cell not in ("FN_B", "FN_D"):
+            if self.sel_triage == "FN" and cell not in ("FN_B", "FN_B_STAR", "FN_D"):
                 continue
             if self.sel_triage == "TP" and cell not in ("TP_B", "TP_D"):
                 continue

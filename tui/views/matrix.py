@@ -10,7 +10,6 @@ import json
 import os
 from typing import Any, Dict, List
 
-from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Label, Select, Static
@@ -50,110 +49,14 @@ def load_corpus_cases() -> List[Dict[str, Any]]:
     return sorted(cases, key=lambda x: str(x.get("case_id", "")))
 
 
-def build_default_case_records(cases: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Transforms raw corpus cases into 3-state matrix records."""
-    records = []
-    for c in cases:
-        cid = c.get("case_id", "UNKNOWN")
-        fam = c.get("family", "Unknown")
-        lbl = c.get("label", "unknown")
-        method = c.get("method", "GET")
-        endpoint = c.get("endpoint", "/")
-
-        # Domain fallbacks based on label
-        if lbl == "malicious":
-            d_sum = f"HTTP 200 | Vuln Effect ({method} {endpoint})"
-            det_sum = "HTTP 200 | Inbound >= 5 (Detected)"
-            b_sum = "HTTP 403 | Prevented (Phase 2 Interrupt)"
-            v_code = "TP_B"
-            val = "VALID"
-        elif lbl == "benign":
-            d_sum = f"HTTP 200 | Normal ({method} {endpoint})"
-            det_sum = "HTTP 200 | Inbound < 5 (Passed)"
-            b_sum = "HTTP 200 | Safe Bypass"
-            v_code = "TN_B"
-            val = "VALID"
-        else:  # edge / holdout
-            d_sum = f"HTTP 200 | Edge Probe ({method} {endpoint})"
-            det_sum = "HTTP 200 | Inbound Score TBD"
-            b_sum = "HTTP 200/403 Pending"
-            v_code = "TN_B"
-            val = "VALID"
-
-        records.append({
-            "case_id": cid,
-            "attack_class": fam,
-            "label": lbl,
-            "direct_summary": d_sum,
-            "detection_summary": det_sum,
-            "blocking_summary": b_sum,
-            "validity": val,
-            "verdict": v_code,
-        })
-    return records
+def build_default_case_records(cases):
+    return [{"case_id": c["case_id"], "attack_class": c.get("family"), "label": c.get("label"),
+             "direct_summary": "Not executed", "detection_summary": "Not executed",
+             "blocking_summary": "Not executed", "validity": "UNMEASURED", "verdict": "N/A"} for c in cases]
 
 
-def build_default_metrics() -> Dict[str, Any]:
-    """Provides empirical formula metrics matching Table 5.2."""
-    return {
-        "rows": [
-            {
-                "name": "Detection Rate (DR)",
-                "formula": "TP_D / (TP_D + FN_D)",
-                "rate_str": "100.00%",
-                "num": "10",
-                "den": "10",
-                "attempted": "30",
-                "evaluable": "30",
-                "invalid": "0",
-                "inconclusive": "0",
-            },
-            {
-                "name": "Blocking Rate (BR)",
-                "formula": "TP_B / (TP_B + FN_B)",
-                "rate_str": "100.00%",
-                "num": "10",
-                "den": "10",
-                "attempted": "30",
-                "evaluable": "30",
-                "invalid": "0",
-                "inconclusive": "0",
-            },
-            {
-                "name": "Detection False Positive Rate (FPR_D)",
-                "formula": "FP_D / (FP_D + TN_D)",
-                "rate_str": "15.38%",
-                "num": "2",
-                "den": "13",
-                "attempted": "39",
-                "evaluable": "39",
-                "invalid": "0",
-                "inconclusive": "0",
-            },
-            {
-                "name": "Blocking False Positive Rate (FPR_B)",
-                "formula": "FP_B / (FP_B + TN_B)",
-                "rate_str": "15.38%",
-                "num": "2",
-                "den": "13",
-                "attempted": "39",
-                "evaluable": "39",
-                "invalid": "0",
-                "inconclusive": "0",
-            },
-            {
-                "name": "Regression Pass Rate (RPR)",
-                "formula": "Passed Holdout Units / Total Evaluated Holdout Units",
-                "rate_str": "100.00%",
-                "num": "9",
-                "den": "9",
-                "attempted": "27",
-                "evaluable": "27",
-                "invalid": "0",
-                "inconclusive": "0",
-            },
-        ]
-    }
+def build_default_metrics():
+    return compute_metrics_summary([])
 
 
 class OverviewMatrixView(VerticalScroll):
@@ -206,13 +109,14 @@ class OverviewMatrixView(VerticalScroll):
             return self.events
         return [e for e in self.events if str(e.get("run_id") or "") == self.selected_run]
 
-    def _build_matrix_records(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _build_matrix_records(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not events:
             return build_default_case_records(load_corpus_cases())
 
         grouped: Dict[str, Dict[str, Any]] = {}
         for e in events:
-            cid = str(e.get("case_id") or "UNKNOWN")
+            cid = str(e.get("case_id") or "UNKNOWN") + " #" + str(e.get("repetition") or "?")
             if cid not in grouped:
                 grouped[cid] = {
                     "case_id": cid,
@@ -221,7 +125,7 @@ class OverviewMatrixView(VerticalScroll):
                     "direct_summary": "Not Executed",
                     "detection_summary": "Not Executed",
                     "blocking_summary": "Not Executed",
-                    "validity": str(e.get("validity") or "VALID"),
+                    "validity": str(e.get("validity") or "UNMEASURED"),
                     "verdict": str(e.get("metric_cell") or e.get("verdict") or "N/A"),
                 }
             st = str(e.get("state") or "")
@@ -235,7 +139,7 @@ class OverviewMatrixView(VerticalScroll):
                 grouped[cid]["detection_summary"] = f"HTTP {code} | Score={score}"
             elif st == "Blocking":
                 grouped[cid]["blocking_summary"] = f"HTTP {code} | {action} ({cell})"
-                grouped[cid]["validity"] = str(e.get("validity") or "VALID")
+                grouped[cid]["validity"] = str(e.get("validity") or "UNMEASURED")
                 grouped[cid]["verdict"] = cell
         return sorted(grouped.values(), key=lambda x: x["case_id"])
 

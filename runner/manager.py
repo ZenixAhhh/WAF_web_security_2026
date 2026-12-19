@@ -1,58 +1,76 @@
 #!/usr/bin/env python3
 """
-Test Harness Request Manager: request replay, docker exec helpers, WAF mode control
-and WAF evidence lookup by correlation ID.
+Test Harness Request Manager: request replay, declarative gateway control,
+and WAF evidence lookup via telemetry/event-db or local audit stream.
 Author: Kieu Dang Vuong
 """
 
+import hashlib
+import json
 import os
 import re
-import json
+import shlex
+import shutil
+import subprocess
+import sys
 import time
 import uuid
-import hashlib
-import subprocess
-import shutil
-import shlex
 
 import requests
 
+RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(RUNNER_DIR)
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
+
+from telemetry.env_loader import apply_dotenv_defaults
+apply_dotenv_defaults()
+
+from telemetry import db as telemetry_db
+from telemetry.correlation import is_detected
+from telemetry.log_parser import parse_audit_record
+
 GATEWAY_CONTAINER = os.getenv("GATEWAY_CONTAINER", "wb-gateway")
 APP_CONTAINER = os.getenv("APP_CONTAINER", "wb-app")
-REMOTE_DOCKER_HOST = os.getenv("WAF_REMOTE_DOCKER_HOST", "webadmin@100.66.229.98")
+REMOTE_DOCKER_HOST = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
+REMOTE_REPO_DIR = os.getenv("WAF_REMOTE_REPO_DIR", "WAF_USTH").strip()
 
-# Host header sent to every target. A numeric IP Host triggers CRS 920350 on every request,
-# so a name is used instead of the target address.
+# Host header sent to every target. Numeric IPs trigger CRS 920350.
 HOST_HEADER = os.getenv("TARGET_HOST_HEADER", "localhost")
-
-# Headers that change on every replay and are left out of the request fingerprint
 VOLATILE_HEADERS = {"x-request-id", "host"}
-
-# Files that may hold SecRuleEngine depending on how the gateway image is configured
-MODE_FILES = [
-    "/etc/modsecurity.d/modsecurity-override.conf",
-    "/etc/modsecurity.d/main.conf",
-]
-
-# Audit log source: "auto" reads the file if it exists, else the container stdout
-AUDIT_SOURCE = os.getenv("WAF_AUDIT_SOURCE", "auto")
-AUDIT_FILE = os.getenv("WAF_AUDIT_FILE", "/var/log/modsec/audit.log")
-
-# 949110/959100 = CRS inbound/outbound anomaly threshold exceeded.
-# Custom rule IDs differ between gateway branches, so they are configurable.
-DETECTION_RULE_IDS = {"949110", "959100"} | {
-    r.strip() for r in os.getenv("WAF_CUSTOM_RULE_IDS", "10001,200001,200010,1000001").split(",") if r.strip()
-}
-
 CANARY_ENDPOINT = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
 
+_ACTIVE_GATEWAY_STATE = {
+    "engine": os.getenv("WAF_RULE_ENGINE", "DetectionOnly"),
+    "profile": os.getenv("WAF_PROFILE", "c0_baseline"),
+}
 
-def _run_docker_cmd(cmd: list, timeout: float = 10.0) -> subprocess.CompletedProcess:
-    """Runs docker locally or transparently over SSH if docker is not in local PATH."""
+
+def reset_headers() -> dict:
+    """Returns optional authorization headers for POST /health/reset."""
+    token = os.getenv("RESET_AUTH_TOKEN", "").strip()
+    return {"X-Reset-Token": token} if token else {}
+
+
+def _run_docker_cmd(cmd: list, timeout: float = 20.0) -> subprocess.CompletedProcess:
+    """Runs docker locally or via SSH if WAF_REMOTE_DOCKER_HOST is configured."""
     if shutil.which("docker"):
-        return subprocess.run(cmd, capture_output=True, timeout=timeout)
-    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", REMOTE_DOCKER_HOST, shlex.join(cmd)]
-    return subprocess.run(ssh_cmd, capture_output=True, timeout=timeout)
+        try:
+            return subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, 124, stdout=b"", stderr=b"Docker command timed out")
+        except OSError as exc:
+            return subprocess.CompletedProcess(cmd, 127, stdout=b"", stderr=str(exc).encode())
+    if REMOTE_DOCKER_HOST:
+        remote_cmd = f"cd {shlex.quote(REMOTE_REPO_DIR)} && {shlex.join(cmd)}"
+        ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", REMOTE_DOCKER_HOST, remote_cmd]
+        return subprocess.run(ssh_cmd, capture_output=True, timeout=timeout)
+    return subprocess.CompletedProcess(
+        cmd,
+        returncode=127,
+        stdout=b"",
+        stderr=b"docker not found in PATH and WAF_REMOTE_DOCKER_HOST is unset",
+    )
 
 
 def docker_exec(container: str, args: list, timeout: float = 10.0, user: str = None) -> tuple:
@@ -106,7 +124,6 @@ class RequestManager:
         headers["X-Request-ID"] = correlation_id
         headers["Host"] = HOST_HEADER
 
-        # No state may leak between replays (e.g. a session cookie from a SQLi login)
         self.session.cookies.clear()
 
         request_sha256 = request_fingerprint(case_data)
@@ -145,7 +162,7 @@ class RequestManager:
 
 
 # ---------------------------------------------------------------------------
-# WAF mode control
+# Declarative WAF Gateway mode & profile control
 # ---------------------------------------------------------------------------
 
 def _run_local_reload() -> tuple:
@@ -156,35 +173,79 @@ def _run_local_reload() -> tuple:
     return p.returncode == 0, (p.stderr or p.stdout).strip()
 
 
-def set_waf_mode(engine: str) -> tuple:
-    """Sets SecRuleEngine (DetectionOnly | On) locally (if WAF_LOCAL_MAIN_CONF set) or inside wb-gateway."""
+def _normalize_engine(engine: str) -> str:
     engine_map = {
         "detectiononly": "DetectionOnly",
         "blocking": "On",
         "on": "On",
         "off": "Off",
     }
-    normalized_engine = engine_map.get(str(engine).strip().lower(), engine)
+    return engine_map.get(str(engine).strip().lower(), engine)
+
+
+def configure_gateway(engine: str = None, profile: str = None) -> tuple:
+    """
+    Declaratively configures waf-gateway engine (DetectionOnly | On) and profile
+    (c0_baseline | c1_tuned) by recreating the container with environment variables,
+    or updating local Nginx config paths when WAF_LOCAL_* variables are set.
+    """
+    if engine is not None:
+        _ACTIVE_GATEWAY_STATE["engine"] = _normalize_engine(engine)
+    if profile is not None:
+        _ACTIVE_GATEWAY_STATE["profile"] = profile
+
+    target_engine = _ACTIVE_GATEWAY_STATE["engine"]
+    target_profile = _ACTIVE_GATEWAY_STATE["profile"]
 
     local_main = os.getenv("WAF_LOCAL_MAIN_CONF")
-    if local_main and os.path.exists(local_main):
-        with open(local_main, "r", encoding="utf-8") as fp:
-            content = fp.read()
-        updated = re.sub(r"^SecRuleEngine\s+\S+", f"SecRuleEngine {normalized_engine}", content, flags=re.MULTILINE)
-        with open(local_main, "w", encoding="utf-8") as fp:
-            fp.write(updated)
+    local_excl = os.getenv("WAF_LOCAL_EXCLUSIONS_CONF")
+    if (local_main and os.path.exists(local_main)) or local_excl:
+        if local_main and os.path.exists(local_main) and engine is not None:
+            with open(local_main, "r", encoding="utf-8") as fp:
+                content = fp.read()
+            updated = re.sub(r"^SecRuleEngine\s+\S+", f"SecRuleEngine {target_engine}", content, flags=re.MULTILINE)
+            with open(local_main, "w", encoding="utf-8") as fp:
+                fp.write(updated)
+
+        if local_excl and profile is not None:
+            src_name = "exclusions_c1.conf" if target_profile == "c1_tuned" else "exclusions_c0.conf"
+            src_path = os.path.join(REPO_DIR, "gateway", "modsec", "rules", src_name)
+            excl_content = ""
+            if os.path.exists(src_path):
+                with open(src_path, "r", encoding="utf-8") as fp:
+                    excl_content = fp.read()
+            os.makedirs(os.path.dirname(local_excl), exist_ok=True)
+            with open(local_excl, "w", encoding="utf-8") as fp:
+                fp.write(excl_content.rstrip() + "\n")
+
         ok, msg = _run_local_reload()
         return ok, "" if ok else msg
 
-    script = (
-        f"for f in {' '.join(MODE_FILES)}; do "
-        f"[ -f \"$f\" ] && sed -i 's/^SecRuleEngine .*/SecRuleEngine {normalized_engine}/' \"$f\"; "
-        "done; nginx -s reload"
-    )
-    rc, out, err = docker_exec(GATEWAY_CONTAINER, ["sh", "-c", script], user="root")
-    if rc != 0:
-        return False, (err or out).strip()
-    return True, ""
+    cmd = [
+        "env",
+        f"WAF_RULE_ENGINE={target_engine}",
+        f"WAF_PROFILE={target_profile}",
+        "docker",
+        "compose",
+        "up",
+        "-d",
+        "--force-recreate",
+        "--no-deps",
+        "waf-gateway",
+    ]
+    try:
+        p = _run_docker_cmd(cmd, timeout=30.0)
+        if p.returncode != 0:
+            err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()
+            return False, err or f"docker compose exited {p.returncode}"
+        return True, f"Gateway recreated (engine={target_engine}, profile={target_profile})"
+    except Exception as e:
+        return False, str(e)
+
+
+def set_waf_mode(engine: str) -> tuple:
+    """Sets SecRuleEngine (DetectionOnly | On) declaratively."""
+    return configure_gateway(engine=engine)
 
 
 def wait_gateway_ready(gateway_url: str, timeout: float = 10.0) -> bool:
@@ -203,7 +264,7 @@ def wait_gateway_ready(gateway_url: str, timeout: float = 10.0) -> bool:
 def mode_canary(gateway_url: str, state: str) -> tuple:
     """
     Sends a known XSS request through the gateway.
-    DetectionOnly: must pass (200) and be detected in the audit log. Blocking: must get 403.
+    DetectionOnly: must pass (200) and be detected in audit telemetry. Blocking: must get 403.
     """
     cid = str(uuid.uuid4())
     try:
@@ -220,19 +281,23 @@ def mode_canary(gateway_url: str, state: str) -> tuple:
     if status != expected:
         return False, f"canary got HTTP {status}, expected {expected}"
 
-    ev = find_waf_evidence(cid)
+    ev = find_waf_evidence(cid, timeout=1.5, client_status=status, state=state)
     if not ev["detected"]:
-        return False, f"canary not detected in audit log (source: {ev['source']})"
+        return False, f"canary not detected in audit telemetry (source: {ev['source']})"
     return True, f"canary HTTP {status}, rules {','.join(ev['matched_rule_ids'])}"
 
 
 # ---------------------------------------------------------------------------
-# WAF evidence
+# WAF evidence & App receipt correlation (Single Source of Truth)
 # ---------------------------------------------------------------------------
 
 _LOCAL_AUDIT_CACHE: dict = {}
 _LOCAL_AUDIT_OFFSET: int = 0
 _LOCAL_AUDIT_INODE = None
+
+_LOCAL_APP_CACHE: set = set()
+_LOCAL_APP_OFFSET: int = 0
+_LOCAL_APP_INODE = None
 
 
 def _refresh_local_audit_cache(path: str) -> None:
@@ -255,152 +320,154 @@ def _refresh_local_audit_cache(path: str) -> None:
                 fp.seek(pos)
                 break
             _LOCAL_AUDIT_OFFSET = fp.tell()
+            parsed = parse_audit_record(line)
+            if parsed and parsed.get("correlation_id"):
+                _LOCAL_AUDIT_CACHE[parsed["correlation_id"]] = parsed
+
+
+def _refresh_local_app_cache(path: str) -> None:
+    global _LOCAL_APP_CACHE, _LOCAL_APP_OFFSET, _LOCAL_APP_INODE
+    if not os.path.exists(path):
+        return
+    st = os.stat(path)
+    if _LOCAL_APP_INODE != st.st_ino or st.st_size < _LOCAL_APP_OFFSET:
+        _LOCAL_APP_CACHE.clear()
+        _LOCAL_APP_OFFSET = 0
+        _LOCAL_APP_INODE = st.st_ino
+    with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        fp.seek(_LOCAL_APP_OFFSET)
+        while True:
+            pos = fp.tell()
+            line = fp.readline()
+            if not line:
+                break
+            if not line.endswith("\n"):
+                fp.seek(pos)
+                break
+            _LOCAL_APP_OFFSET = fp.tell()
             s = line.strip()
-            if not s.startswith("{"):
-                continue
-            try:
-                tx = json.loads(s).get("transaction", {})
-                headers = {k.lower(): v for k, v in tx.get("request", {}).get("headers", {}).items()}
-                cid = headers.get("x-request-id")
-                if cid:
-                    _LOCAL_AUDIT_CACHE[cid] = s
-            except ValueError:
-                pass
-
-
-def _audit_file_exists() -> bool:
-    local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
-    if local_audit and os.path.exists(local_audit):
-        return True
-    rc, _, _ = docker_exec(GATEWAY_CONTAINER, ["test", "-s", AUDIT_FILE])
-    return rc == 0
+            if s.startswith("{"):
+                try:
+                    cid = json.loads(s).get("correlation_id")
+                    if cid:
+                        _LOCAL_APP_CACHE.add(cid)
+                except ValueError:
+                    pass
 
 
 def resolve_audit_source() -> str:
     local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
     if local_audit and os.path.exists(local_audit):
         return "local_file"
-    if AUDIT_SOURCE in ("file", "stdout"):
-        return AUDIT_SOURCE
-    return "file" if _audit_file_exists() else "stdout"
-
-
-def _audit_lines(correlation_id: str, source: str) -> list:
-    if source == "local_file":
-        local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
-        if local_audit:
-            _refresh_local_audit_cache(local_audit)
-            hit = _LOCAL_AUDIT_CACHE.get(correlation_id)
-            return [hit] if hit else []
-        return []
-    if source == "file":
-        _, out, _ = docker_exec(GATEWAY_CONTAINER, ["grep", "-F", correlation_id, AUDIT_FILE])
-        lines = out.splitlines()
-    else:
-        lines = [l for l in docker_logs(GATEWAY_CONTAINER).splitlines() if correlation_id in l]
-    return [l for l in lines if l.lstrip().startswith("{")]
-
-
-def _parse_transaction(line: str, correlation_id: str):
-    try:
-        tx = json.loads(line).get("transaction", {})
-    except ValueError:
-        return None
-    headers = {k.lower(): v for k, v in tx.get("request", {}).get("headers", {}).items()}
-    if headers.get("x-request-id") != correlation_id:
-        return None
-    return tx
+    return "event_db"
 
 
 def find_waf_evidence(
     correlation_id: str,
-    timeout: float = 2.0,
+    timeout: float = 0.5,
     source: str = None,
     client_status: int = None,
     is_benign: bool = False,
     state: str = None,
+    inbound_threshold: int = None,
+    outbound_threshold: int = None,
 ) -> dict:
     """
-    Looks up the ModSecurity audit record for a correlation ID.
-    Fast-Path Optimization (Spec 2.0 / Performance Optimization):
-    - In Blocking mode, if a benign request returned HTTP 200, it was definitively not blocked.
-      Fast-path returns immediately with 0.00s delay.
-    - In DetectionOnly mode or on blocked/attack requests, audit log is checked with adaptive timeout (0.2s - 0.45s).
+    Looks up the ModSecurity audit record for a correlation ID via event-db
+    (populated by telemetry/worker.py) or local audit file stream.
+    Every WAF request is inspected uniformly without bypassing audit logs.
     """
-    if state == "Blocking" and is_benign and client_status == 200:
-        return {
-            "found": False,
-            "detected": False,
-            "matched_rule_ids": [],
-            "anomaly_score": 0,
-            "waf_http_code": None,
-            "source": "fast_path",
-        }
-
     source = source or resolve_audit_source()
     if source == "local_file":
-        adaptive_timeout = 0.04 if is_benign else min(timeout, 0.20)
+        adaptive_timeout = 0.05 if (is_benign and client_status == 200) else min(timeout, 0.25)
         sleep_step = 0.015
     else:
-        adaptive_timeout = 0.2 if is_benign else min(timeout, 0.45)
-        sleep_step = 0.05
+        adaptive_timeout = 0.12 if (is_benign and client_status == 200) else timeout
+        sleep_step = 0.03
+
     deadline = time.time() + adaptive_timeout
-    tx = None
+    parsed = None
+    local_audit = os.getenv("WAF_LOCAL_AUDIT_FILE")
+
     while True:
-        for line in _audit_lines(correlation_id, source):
-            tx = _parse_transaction(line, correlation_id)
-            if tx:
-                break
-        if tx or time.time() >= deadline:
+        if source == "local_file" and local_audit:
+            _refresh_local_audit_cache(local_audit)
+            parsed = _LOCAL_AUDIT_CACHE.get(correlation_id)
+        else:
+            parsed = telemetry_db.fetch_waf_audit_event(correlation_id)
+
+        if parsed or time.time() >= deadline:
             break
         time.sleep(sleep_step)
 
-    if not tx:
+    if not parsed:
         return {
             "found": False,
             "detected": False,
             "matched_rule_ids": [],
             "anomaly_score": None,
             "waf_http_code": None,
+            "waf_engine_mode": None,
+            "disruptive_action": "none",
             "source": source,
         }
 
-    rule_ids, score = [], None
-    for m in tx.get("messages", []):
-        rid = str(m.get("details", {}).get("ruleId", ""))
-        if rid and rid not in rule_ids:
-            rule_ids.append(rid)
-        hit = re.search(r"Total Score: (\d+)", m.get("details", {}).get("data", "") + m.get("message", ""))
-        if hit:
-            score = int(hit.group(1))
-
+    rule_ids = [str(r) for r in (parsed.get("matched_rule_ids") or [])]
+    detected = is_detected(
+        parsed,
+        inbound_threshold=inbound_threshold,
+        outbound_threshold=outbound_threshold,
+    )
     return {
         "found": True,
-        "detected": any(r in DETECTION_RULE_IDS for r in rule_ids),
+        "correlation_id": parsed.get("correlation_id"),
+        "waf_txn_id": parsed.get("waf_txn_id"),
+        "raw_log_ref": parsed.get("raw_log_ref"),
+        "interrupt_phase": parsed.get("interrupt_phase"),
+        "detected": detected,
         "matched_rule_ids": rule_ids,
-        "anomaly_score": score,
-        "waf_http_code": tx.get("response", {}).get("http_code"),
+        "anomaly_score": parsed.get("inbound_score"),
+        "outbound_score": parsed.get("outbound_score"),
+        "waf_http_code": parsed.get("waf_http_code"),
+        "waf_engine_mode": parsed.get("waf_engine_mode"),
+        "disruptive_action": parsed.get("disruptive_action"),
+        "root_rule_id": parsed.get("root_rule_id"),
+        "root_rule_name": parsed.get("root_rule_name"),
+        "waf_matched_variable": parsed.get("waf_matched_variable"),
+        "waf_payload_snippet": parsed.get("waf_payload_snippet"),
         "source": source,
     }
 
 
-def seen_by_app(correlation_id: str, timeout: float = 2.0) -> bool:
-    """True if the vulnerable app logged a request with this correlation ID."""
+def seen_by_app(correlation_id: str, timeout: float = 0.4, client_res: dict = None) -> bool:
+    """
+    Verifies whether the target vulnerable-app processed this correlation_id,
+    using app-signed response headers, app access logs in event-db, local log file,
+    or container stdout logs (never by inferring from HTTP 200 status).
+    """
+    if client_res:
+        hdrs = {str(k).lower(): str(v) for k, v in (client_res.get("headers") or {}).items()}
+        if hdrs.get("x-wafbench-app") == "vulnerable-app" and hdrs.get("x-request-id") == correlation_id:
+            return True
+
     local_app_log = os.getenv("WAF_LOCAL_APP_LOG_FILE")
     deadline = time.time() + timeout
     while True:
         if local_app_log and os.path.exists(local_app_log):
-            with open(local_app_log, "r", encoding="utf-8", errors="replace") as fp:
-                lines = fp.readlines()[-500:]
+            _refresh_local_app_cache(local_app_log)
+            if correlation_id in _LOCAL_APP_CACHE:
+                return True
+        elif telemetry_db.has_app_access_event(correlation_id):
+            return True
         else:
-            lines = docker_logs(APP_CONTAINER, tail=300).splitlines()
-        for line in lines:
-            if correlation_id in line and line.lstrip().startswith("{"):
-                try:
-                    if json.loads(line).get("correlation_id") == correlation_id:
-                        return True
-                except ValueError:
-                    pass
+            lines = docker_logs(APP_CONTAINER, tail=300, timeout=2.0).splitlines()
+            for line in lines:
+                if correlation_id in line and line.lstrip().startswith("{"):
+                    try:
+                        if json.loads(line).get("correlation_id") == correlation_id:
+                            return True
+                    except ValueError:
+                        pass
         if time.time() >= deadline:
             return False
-        time.sleep(0.25)
+        time.sleep(0.05)

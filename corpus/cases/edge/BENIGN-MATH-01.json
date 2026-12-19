@@ -1,8 +1,8 @@
 {
-  "case_id": "SQLI-EDGE-01",
-  "family": "SQL Injection",
+  "case_id": "BENIGN-MATH-01",
+  "family": "Reflected XSS",
   "label": "edge",
-  "endpoint": "/search?q=how+to+use+northwind+database+or+tempdb",
+  "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
   "method": "GET",
   "headers": {
     "X-Request-ID": "{correlation_id}",

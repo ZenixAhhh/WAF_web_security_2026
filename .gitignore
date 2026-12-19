@@ -24,7 +24,9 @@ Thumbs.db
 *:Zone.Identifier
 
 # Test artifacts & Temporary files
-runner/results/*.csv
+runner/results/
+.ruff_cache/
+*.egg-info/
 telemetry/temp/
 .pytest_cache/
 

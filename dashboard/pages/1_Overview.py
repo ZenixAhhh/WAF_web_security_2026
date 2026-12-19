@@ -7,19 +7,21 @@ and Dynamic Cumulative Time-Series Curves (DR(t), BR(t), FPR_B(t)).
 Clean Academic Theme with Animate UI Motion Tokens.
 """
 
+import html
 import math
 import os
 import sys
-import json
 import pandas as pd
 import streamlit as st
 
-# Import shared academic styling
+# Import shared academic styling and data loader
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from styles import apply_academic_styling
 except ImportError:
-    apply_academic_styling = lambda: None
+    def apply_academic_styling():
+        pass
+from data_loader import load_dashboard_data, resolve_policy_metadata
 
 st.set_page_config(
     page_title="Executive Overview - WAFBench",
@@ -32,7 +34,7 @@ apply_academic_styling()
 def wilson_ci_95(successes: int, total: int) -> tuple:
     """Computes Wilson Score 95% Confidence Interval."""
     if not total or total <= 0:
-        return (0.0, 0.0, 0.0)
+        return ("N/A", "N/A", "N/A")
     z = 1.96
     p = successes / total
     z2 = z * z
@@ -240,47 +242,8 @@ st.markdown("""
 
 
 def load_data():
-    """
-    Loads telemetry events and batch metrics from PostgreSQL event-db if reachable;
-    otherwise falls back automatically to sample_events.json (Demo Mode).
-    """
-    metrics_row = None
-    try:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-        conn = psycopg2.connect(
-            host=os.getenv("EVENT_DB_HOST", "wb-event-db" if os.path.exists("/.dockerenv") else "localhost"),
-            port=int(os.getenv("EVENT_DB_PORT", "5432")),
-            dbname=os.getenv("EVENT_DB_NAME", "wafbench_events"),
-            user=os.getenv("EVENT_DB_USER", "telemetry_user"),
-            password=os.getenv("EVENT_DB_PASSWORD", "telemetry_secret_pass"),
-            cursor_factory=RealDictCursor,
-            connect_timeout=2
-        )
-        query = "SELECT * FROM normalized_events ORDER BY id ASC LIMIT 10000;"
-        df = pd.read_sql(query, conn)
-
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM evaluation_metrics ORDER BY id DESC LIMIT 1;")
-            metrics_row = cur.fetchone()
-            cur.close()
-        except Exception:
-            pass
-
-        conn.close()
-        if df is not None and not df.empty:
-            return df, False, metrics_row
-    except Exception:
-        pass
-
-    sample_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sample_events.json")
-    if os.path.exists(sample_file):
-        with open(sample_file, "r", encoding="utf-8") as f:
-            records = json.load(f)
-        return pd.DataFrame(records), True, None
-
-    return pd.DataFrame(), False, None
+    """Loads telemetry events and batch metrics via shared data_loader."""
+    return load_dashboard_data(ascending=True)
 
 
 data_res = load_data()
@@ -292,8 +255,9 @@ elif isinstance(data_res, tuple) and len(data_res) == 2:
 else:
     df, is_demo, metrics_config = data_res, True, None
 
-config_rev = (metrics_config.get("config_revision") if metrics_config else None) or "C0 Baseline"
-target_badge_text = f"Target: {config_rev}"
+meta = resolve_policy_metadata(metrics_config)
+config_rev = meta["config_revision"]
+target_badge_text = f"Target: {html.escape(config_rev)}"
 
 source_badge = (
     '<span class="academic-badge academic-badge-demo">Source: Corpus Reference (sample_events.json)</span>'
@@ -314,12 +278,15 @@ st.markdown(f"""
     <div class="academic-badge-row">
         {source_badge}
         <span class="academic-badge">{target_badge_text}</span>
-        <span class="academic-badge">OWASP CRS: v4.0.0 (PL1)</span>
-        <span class="academic-badge">Threshold: Inbound Score ≥ 5</span>
+        <span class="academic-badge">OWASP CRS: {html.escape(meta['crs_version'])} (PL{html.escape(meta['paranoia_level'])})</span>
+        <span class="academic-badge">Threshold: Inbound Score >= {html.escape(meta['inbound_threshold'])}</span>
         <span class="academic-badge">Framework: 3-Tier Correlated (Stage 5)</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
+
+if is_demo:
+    st.warning("DEMO MODE ACTIVE: PostgreSQL event-db is unreachable or empty. Displaying offline reference dataset (sample_events.json).")
 
 if not df.empty:
     run_col1, run_col2 = st.columns([1.5, 3.5])
@@ -339,7 +306,7 @@ if not df.empty:
 
     # 1. Core Metrics & Wilson 95% CI
     tp_b = len(valid_df[valid_df["metric_cell"] == "TP_B"])
-    fn_b = len(valid_df[valid_df["metric_cell"] == "FN_B"])
+    fn_b = len(valid_df[valid_df["metric_cell"].isin(["FN_B", "FN_B_STAR"])])
     br = (tp_b / (tp_b + fn_b) * 100) if (tp_b + fn_b) > 0 else 0.0
     br_ci = wilson_ci_95(tp_b, tp_b + fn_b)
 
@@ -368,11 +335,11 @@ if not df.empty:
         if not hold_df.empty:
             hold_waf = hold_df[hold_df["state"] != "Direct-to-App"]
             hold_pass = hold_waf["metric_cell"].isin(["TP_D", "TN_D", "TP_B", "TN_B"]).sum()
-            rpr = (hold_pass / len(hold_waf) * 100.0) if len(hold_waf) > 0 else 100.0
+            rpr = (hold_pass / len(hold_waf) * 100.0) if len(hold_waf) > 0 else None
             rpr_note = f"{hold_pass}/{len(hold_waf)} holdout replays"
         else:
-            rpr = 100.0
-            rpr_note = "C0 baseline invariance"
+            rpr = None
+            rpr_note = "No evaluable holdout"
 
     # 2. Executive KPI Cards
     c1, c2, c3, c4, c5 = st.columns(5)
@@ -384,7 +351,7 @@ if not df.empty:
                 <span>Blocking Rate (BR)</span>
                 <span class="metric-formula-badge">Table 5.2</span>
             </div>
-            <div class="metric-value">{br:.1f}%</div>
+            <div class="metric-value">{format(br, ".1f") + "%" if tp_b + fn_b else "N/A"}</div>
             <div class="metric-subtitle">
                 <strong>{tp_b}</strong> / {tp_b + fn_b} attacks | CI95: [{br_ci[0]}%, {br_ci[1]}%]<br>
                 <span style="font-family: ui-monospace, monospace; font-size: 0.70rem; color: #64748b;">Formula: TP_B / (TP_B + FN_B)</span>
@@ -399,7 +366,7 @@ if not df.empty:
                 <span>Detection Rate (DR)</span>
                 <span class="metric-formula-badge">Table 5.2</span>
             </div>
-            <div class="metric-value">{dr:.1f}%</div>
+            <div class="metric-value">{format(dr, ".1f") + "%" if tp_d + fn_d else "N/A"}</div>
             <div class="metric-subtitle">
                 <strong>{tp_d}</strong> / {tp_d + fn_d} attacks | CI95: [{dr_ci[0]}%, {dr_ci[1]}%]<br>
                 <span style="font-family: ui-monospace, monospace; font-size: 0.70rem; color: #64748b;">Formula: TP_D / (TP_D + FN_D)</span>
@@ -414,7 +381,7 @@ if not df.empty:
                 <span>Blocking FPR (FPR_B)</span>
                 <span class="metric-formula-badge">Table 5.2</span>
             </div>
-            <div class="metric-value">{fpr_b:.1f}%</div>
+            <div class="metric-value">{format(fpr_b, ".1f") + "%" if fp_b + tn_b else "N/A"}</div>
             <div class="metric-subtitle">
                 <strong>{fp_b}</strong> / {fp_b + tn_b} benign | CI95: [{fpr_ci[0]}%, {fpr_ci[1]}%]<br>
                 <span style="font-family: ui-monospace, monospace; font-size: 0.70rem; color: #64748b;">Formula: FP_B / (FP_B + TN_B)</span>
@@ -429,7 +396,7 @@ if not df.empty:
                 <span>Detection FPR (FPR_D)</span>
                 <span class="metric-formula-badge">Table 5.2</span>
             </div>
-            <div class="metric-value">{fpr_d:.1f}%</div>
+            <div class="metric-value">{format(fpr_d, ".1f") + "%" if fp_d + tn_d else "N/A"}</div>
             <div class="metric-subtitle">
                 <strong>{fp_d}</strong> false alarms of {fp_d + tn_d} benign<br>
                 <span style="font-family: ui-monospace, monospace; font-size: 0.70rem; color: #64748b;">Formula: FP_D / (FP_D + TN_D)</span>
@@ -444,7 +411,7 @@ if not df.empty:
                 <span>Regression Pass (RPR)</span>
                 <span class="metric-formula-badge">Table 5.2</span>
             </div>
-            <div class="metric-value">{rpr:.1f}%</div>
+            <div class="metric-value">{format(rpr, ".1f") + "%" if rpr is not None else "N/A"}</div>
             <div class="metric-subtitle">
                 <strong>{rpr_note}</strong><br>
                 <span style="font-family: ui-monospace, monospace; font-size: 0.70rem; color: #64748b;">Formula: Passed / Eligible Units</span>
@@ -485,7 +452,7 @@ if not df.empty:
         waf_events["is_tp_d"] = (waf_events["metric_cell"] == "TP_D").astype(int)
         waf_events["is_fn_d"] = (waf_events["metric_cell"] == "FN_D").astype(int)
         waf_events["is_tp_b"] = (waf_events["metric_cell"] == "TP_B").astype(int)
-        waf_events["is_fn_b"] = (waf_events["metric_cell"] == "FN_B").astype(int)
+        waf_events["is_fn_b"] = (waf_events["metric_cell"].isin(["FN_B", "FN_B_STAR"])).astype(int)
         waf_events["is_fp_b"] = (waf_events["metric_cell"] == "FP_B").astype(int)
         waf_events["is_tn_b"] = (waf_events["metric_cell"] == "TN_B").astype(int)
 
@@ -493,9 +460,9 @@ if not df.empty:
         b_denom = waf_events["is_tp_b"].cumsum() + waf_events["is_fn_b"].cumsum()
         fp_denom = waf_events["is_fp_b"].cumsum() + waf_events["is_tn_b"].cumsum()
 
-        waf_events["DR(t)"] = (waf_events["is_tp_d"].cumsum() / d_denom.replace(0, float("nan")) * 100).ffill().fillna(100.0)
-        waf_events["BR(t)"] = (waf_events["is_tp_b"].cumsum() / b_denom.replace(0, float("nan")) * 100).ffill().fillna(100.0)
-        waf_events["FPR_B(t)"] = (waf_events["is_fp_b"].cumsum() / fp_denom.replace(0, float("nan")) * 100).ffill().fillna(0.0)
+        waf_events["DR(t)"] = (waf_events["is_tp_d"].cumsum() / d_denom.replace(0, float("nan")) * 100).ffill()
+        waf_events["BR(t)"] = (waf_events["is_tp_b"].cumsum() / b_denom.replace(0, float("nan")) * 100).ffill()
+        waf_events["FPR_B(t)"] = (waf_events["is_fp_b"].cumsum() / fp_denom.replace(0, float("nan")) * 100).ffill()
 
         try:
             import plotly.graph_objects as go
@@ -590,8 +557,8 @@ if not df.empty:
                 </tbody>
             </table>
             <div class="matrix-footer">
-                <span>Empirical Blocking Rate: <strong>{br:.1f}%</strong></span>
-                <span>Blocking False Positive Rate: <strong>{fpr_b:.1f}%</strong></span>
+                <span>Empirical Blocking Rate: <strong>{format(br, ".1f") + "%" if tp_b + fn_b else "N/A"}</strong></span>
+                <span>Blocking False Positive Rate: <strong>{format(fpr_b, ".1f") + "%" if fp_b + tn_b else "N/A"}</strong></span>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -649,8 +616,8 @@ if not df.empty:
                 </tbody>
             </table>
             <div class="matrix-footer">
-                <span>Detection Rate: <strong>{dr:.1f}%</strong></span>
-                <span>Detection False Positive Rate: <strong>{fpr_d:.1f}%</strong></span>
+                <span>Detection Rate: <strong>{format(dr, ".1f") + "%" if tp_d + fn_d else "N/A"}</strong></span>
+                <span>Detection False Positive Rate: <strong>{format(fpr_d, ".1f") + "%" if fp_d + tn_d else "N/A"}</strong></span>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -686,7 +653,7 @@ if not df.empty:
         for fam in target_fams:
             sub = eval_df_cat[eval_df_cat["norm_family"] == fam]
             _tpb = len(sub[sub["metric_cell"] == "TP_B"])
-            _fnb = len(sub[sub["metric_cell"] == "FN_B"])
+            _fnb = len(sub[sub["metric_cell"].isin(["FN_B", "FN_B_STAR"])])
             _fpb = len(sub[sub["metric_cell"] == "FP_B"])
             _tnb = len(sub[sub["metric_cell"] == "TN_B"])
 

@@ -4,8 +4,9 @@
 
 SHELL := /bin/bash
 COMPOSE := docker compose
+PYTHON := python3
 
-.PHONY: help up down restart status reset mode-detection mode-blocking reload-waf logs test clean
+.PHONY: help up down restart status reset mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean
 
 help:
 	@echo "======================================================================"
@@ -16,17 +17,20 @@ help:
 	@echo "  make restart        - Restart all running services"
 	@echo "  make status         - Inspect container status and healthcheck results"
 	@echo "  make reset          - Trigger fixture reset: POST 127.0.0.1:8001/health/reset"
-	@echo "  make mode-detection - Switch WAF to DetectionOnly mode and reload Nginx"
-	@echo "  make mode-blocking  - Switch WAF to Blocking (On) mode and reload Nginx"
-	@echo "  make reload-waf     - Reload Nginx & ModSecurity inside wb-gateway"
+	@echo "  make mode-detection - Recreate waf-gateway with WAF_RULE_ENGINE=DetectionOnly"
+	@echo "  make mode-blocking  - Recreate waf-gateway with WAF_RULE_ENGINE=On"
+	@echo "  make profile-c0     - Recreate waf-gateway with WAF_PROFILE=c0_baseline"
+	@echo "  make profile-c1     - Recreate waf-gateway with WAF_PROFILE=c1_tuned"
+	@echo "  make reload-waf     - Recreate waf-gateway cleanly from .env configuration"
 	@echo "  make logs           - Stream live logs from all containers"
 	@echo "  make test           - Execute automated 3-state test harness"
-	@echo "  make clean          - Remove all containers, networks, and data volumes"
+	@echo "  make clean          - Remove all containers, volumes, and data volumes"
 	@echo "======================================================================"
 
 up:
 	@echo "[+] Starting WAFBench laboratory (7 microservices)..."
-	$(COMPOSE) up -d --build
+	$(PYTHON) scripts/init_lab.py
+	$(COMPOSE) up -d --build --wait --wait-timeout 120
 
 down:
 	@echo "[-] Stopping WAFBench laboratory..."
@@ -42,32 +46,46 @@ status:
 
 reset:
 	@echo "[*] Triggering application fixture reset (POST 127.0.0.1:8001/health/reset)..."
-	@curl -s -X POST http://127.0.0.1:8001/health/reset | jq . || curl -s -X POST http://127.0.0.1:8001/health/reset
+	@$(PYTHON) scripts/reset_fixture.py
+
+define set_env_key
+	@$(PYTHON) -c 'import pathlib, re, shutil; p = pathlib.Path(".env"); ex = pathlib.Path(".env.example"); (not p.exists() and ex.exists()) and shutil.copy(ex, p); txt = p.read_text(encoding="utf-8") if p.exists() else ""; pat = re.compile(r"^$(1)=.*$$", re.M); new = pat.sub("$(1)=$(2)", txt) if pat.search(txt) else (txt.rstrip("\n") + "\n$(1)=$(2)\n").lstrip("\n"); p.write_text(new, encoding="utf-8")'
+endef
 
 mode-detection:
 	@echo "[*] Activating WAF mode: DetectionOnly"
-	@sed -i 's/^WAF_RULE_ENGINE=.*/WAF_RULE_ENGINE=DetectionOnly/' .env 2>/dev/null || true
-	@docker exec wb-gateway sed -i 's/SecRuleEngine .*/SecRuleEngine DetectionOnly/' /etc/modsecurity.d/main.conf 2>/dev/null || true
-	@$(MAKE) reload-waf
+	$(call set_env_key,WAF_RULE_ENGINE,DetectionOnly)
+	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 	@echo "[OK] DetectionOnly mode successfully activated."
 
 mode-blocking:
 	@echo "[*] Activating WAF mode: Blocking (On)"
-	@sed -i 's/^WAF_RULE_ENGINE=.*/WAF_RULE_ENGINE=On/' .env 2>/dev/null || true
-	@docker exec wb-gateway sed -i 's/SecRuleEngine .*/SecRuleEngine On/' /etc/modsecurity.d/main.conf 2>/dev/null || true
-	@$(MAKE) reload-waf
+	$(call set_env_key,WAF_RULE_ENGINE,On)
+	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 	@echo "[OK] Blocking mode successfully activated."
 
+profile-c0:
+	@echo "[*] Activating WAF profile: c0_baseline"
+	$(call set_env_key,WAF_PROFILE,c0_baseline)
+	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
+	@echo "[OK] C0 Baseline profile successfully activated."
+
+profile-c1:
+	@echo "[*] Activating WAF profile: c1_tuned"
+	$(call set_env_key,WAF_PROFILE,c1_tuned)
+	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
+	@echo "[OK] C1 Tuned profile successfully activated."
+
 reload-waf:
-	@echo "[*] Reloading Nginx & ModSecurity configuration..."
-	@docker exec wb-gateway nginx -s reload 2>/dev/null || true
+	@echo "[*] Recreating waf-gateway from declarative environment configuration..."
+	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 
 logs:
 	$(COMPOSE) logs -f
 
 test:
 	@echo "[*] Executing test runner..."
-	@python3 runner/test.py
+	$(PYTHON) runner/test.py
 
 clean:
 	@echo "[!] Purging all containers, volumes, and networks..."

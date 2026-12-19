@@ -8,6 +8,13 @@ import sys
 import json
 from typing import Optional, Dict, Any, List
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from env_loader import apply_dotenv_defaults
+    apply_dotenv_defaults()
+except ImportError:
+    pass
+
 #handle psycopg2 availability (ex: host terminal vs Docker container)
 try:
     import psycopg2
@@ -44,6 +51,7 @@ def get_connection():
         dbname=cfg["dbname"],
         user=cfg["user"],
         password=cfg["password"],
+        connect_timeout=3,
         cursor_factory=RealDictCursor,
     )
 
@@ -152,6 +160,7 @@ def _execute(sql: str, params=None, fetch: bool = False):
 # Idempotent DDL for an event-db created from an older schema.sql.
 # schema.sql only runs on a fresh volume (docker-entrypoint-initdb.d), so the worker applies this at start.
 MIGRATIONS = """
+ALTER TABLE normalized_events ALTER COLUMN backend_effect DROP DEFAULT;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS outbound_score INT DEFAULT 0;
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS waf_engine_mode VARCHAR(32);
@@ -161,10 +170,22 @@ ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS runner_validity VARCHAR(3
 ALTER TABLE normalized_events ADD COLUMN IF NOT EXISTS runner_invalid_reason TEXT;
 ALTER TABLE normalized_events ALTER COLUMN metric_cell SET DEFAULT 'PENDING_TELEMETRY';
 ALTER TABLE normalized_events ALTER COLUMN app_received SET DEFAULT NULL;
+ALTER TABLE evaluation_metrics ADD COLUMN IF NOT EXISTS paranoia_level INT NOT NULL DEFAULT 1;
+ALTER TABLE evaluation_metrics ADD COLUMN IF NOT EXISTS inbound_threshold INT NOT NULL DEFAULT 5;
+ALTER TABLE evaluation_metrics ADD COLUMN IF NOT EXISTS outbound_threshold INT NOT NULL DEFAULT 4;
+ALTER TABLE evaluation_metrics ADD COLUMN IF NOT EXISTS crs_version VARCHAR(32) NOT NULL DEFAULT 'unknown';
 CREATE TABLE IF NOT EXISTS waf_audit_events (
     correlation_id VARCHAR(64) PRIMARY KEY,
     waf_txn_id VARCHAR(64),
     parsed JSONB NOT NULL,
+    received_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS app_access_events (
+    correlation_id VARCHAR(64) PRIMARY KEY,
+    status INT,
+    method VARCHAR(16),
+    path TEXT,
+    duration_ms DOUBLE PRECISION,
     received_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS ingest_offsets (
@@ -277,6 +298,92 @@ def stage_waf_audit(parsed: Dict[str, Any]) -> bool:
         return False
 
 
+def stage_app_access(entry: Dict[str, Any]) -> bool:
+    """Stages a parsed application access log entry keyed by correlation_id."""
+    corr_id = (entry.get("correlation_id") or "").strip()
+    if not corr_id:
+        return False
+    sql = """
+    INSERT INTO app_access_events (correlation_id, status, method, path, duration_ms)
+    VALUES (%(correlation_id)s, %(status)s, %(method)s, %(path)s, %(duration_ms)s)
+    ON CONFLICT (correlation_id) DO UPDATE SET
+        status = EXCLUDED.status,
+        method = EXCLUDED.method,
+        path = EXCLUDED.path,
+        duration_ms = EXCLUDED.duration_ms,
+        received_at = CURRENT_TIMESTAMP;
+    """
+    try:
+        _execute(sql, {
+            "correlation_id": corr_id,
+            "status": entry.get("status"),
+            "method": entry.get("method"),
+            "path": entry.get("path"),
+            "duration_ms": entry.get("duration_ms"),
+        })
+        return True
+    except Exception as e:
+        print(f"[!] Error staging app access record: {e}")
+        return False
+
+
+def update_app_telemetry(correlation_id: str, entry: Dict[str, Any]) -> bool:
+    """Marks normalized_events.app_received=TRUE when the backend access log confirms receipt."""
+    sql = """
+    UPDATE normalized_events
+    SET app_received = TRUE,
+        app_log_ref = COALESCE(app_log_ref, %(app_log_ref)s)
+    WHERE correlation_id = %(correlation_id)s;
+    """
+    try:
+        return _execute(sql, {
+            "correlation_id": correlation_id,
+            "app_log_ref": entry.get("timestamp") or correlation_id,
+        }) > 0
+    except Exception:
+        return False
+
+
+def fetch_waf_audit_event(correlation_id: str) -> Optional[Dict[str, Any]]:
+    """Indexed lookup of a staged ModSecurity audit record in event-db."""
+    if not correlation_id:
+        return None
+    try:
+        rows = _execute(
+            "SELECT parsed FROM waf_audit_events WHERE correlation_id = %s LIMIT 1;",
+            (correlation_id,),
+            fetch=True,
+        )
+        if rows:
+            parsed = rows[0].get("parsed")
+            if isinstance(parsed, str):
+                return json.loads(parsed)
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
+def has_app_access_event(correlation_id: str) -> bool:
+    """Indexed check verifying whether the target app logged this correlation_id."""
+    if not correlation_id:
+        return False
+    try:
+        rows = _execute(
+            """
+            SELECT 1 FROM app_access_events WHERE correlation_id = %s
+            UNION ALL
+            SELECT 1 FROM normalized_events WHERE correlation_id = %s AND app_received IS TRUE
+            LIMIT 1;
+            """,
+            (correlation_id, correlation_id),
+            fetch=True,
+        )
+        return bool(rows)
+    except Exception:
+        return False
+
+
 _JOINED_SELECT = """
 SELECT e.*, w.parsed AS waf_parsed, w.received_at AS waf_received_at,
        EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - e.created_at)) AS age_s
@@ -334,17 +441,28 @@ def save_offset(log_path: str, inode: int, file_offset: int) -> bool:
 
 def save_batch_metrics(metrics: Dict[str, Any]) -> bool:
     """Upserts one evaluation_metrics row (Table 4.6) per batch."""
+    payload = dict(metrics)
+    payload.setdefault("paranoia_level", int(os.getenv("CRS_PARANOIA_LEVEL", "1")))
+    payload.setdefault("inbound_threshold", int(os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5")))
+    payload.setdefault("outbound_threshold", int(os.getenv("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4")))
+    payload.setdefault("crs_version", os.getenv("CRS_VERSION", "unknown"))
     sql = """
     INSERT INTO evaluation_metrics (
-        batch_id, config_revision, total_attempted, total_evaluable, total_invalid, total_inconclusive,
+        batch_id, config_revision, paranoia_level, inbound_threshold, outbound_threshold, crs_version,
+        total_attempted, total_evaluable, total_invalid, total_inconclusive,
         detection_rate, blocking_rate, detection_fpr, blocking_fpr, regression_pass_rate
     ) VALUES (
-        %(batch_id)s, %(config_revision)s, %(total_attempted)s, %(total_evaluable)s, %(total_invalid)s,
+        %(batch_id)s, %(config_revision)s, %(paranoia_level)s, %(inbound_threshold)s, %(outbound_threshold)s, %(crs_version)s,
+        %(total_attempted)s, %(total_evaluable)s, %(total_invalid)s,
         %(total_inconclusive)s, %(detection_rate)s, %(blocking_rate)s, %(detection_fpr)s, %(blocking_fpr)s,
         %(regression_pass_rate)s
     )
     ON CONFLICT (batch_id) DO UPDATE SET
         config_revision = EXCLUDED.config_revision,
+        paranoia_level = EXCLUDED.paranoia_level,
+        inbound_threshold = EXCLUDED.inbound_threshold,
+        outbound_threshold = EXCLUDED.outbound_threshold,
+        crs_version = EXCLUDED.crs_version,
         total_attempted = EXCLUDED.total_attempted,
         total_evaluable = EXCLUDED.total_evaluable,
         total_invalid = EXCLUDED.total_invalid,
@@ -357,7 +475,7 @@ def save_batch_metrics(metrics: Dict[str, Any]) -> bool:
         created_at = CURRENT_TIMESTAMP;
     """
     try:
-        _execute(sql, metrics)
+        _execute(sql, payload)
         return True
     except Exception as e:
         print(f"[!] Error saving batch metrics: {e}")
@@ -482,7 +600,7 @@ def run_local_terminal_demo():
     """)
 
     sample_corr_id = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-    print(f"\n[Step 1: Client Probe Ingestion via X-Request-ID]")
+    print("\n[Step 1: Client Probe Ingestion via X-Request-ID]")
     print(f" -> Probe: SQLI-001 (POST /login) | Correlation ID: {sample_corr_id}")
     cur.execute("""
     INSERT INTO normalized_events (
@@ -495,8 +613,8 @@ def run_local_terminal_demo():
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "VALID"
     ))
 
-    print(f"\n[Step 2: WAF Telemetry Update (ModSecurity ECS-lite Ingestion)]")
-    print(f" -> Matched CRS Rule: 942100 | Score: 10 | Disruptive Action: block (Phase 2)")
+    print("\n[Step 2: WAF Telemetry Update (ModSecurity ECS-lite Ingestion)]")
+    print(" -> Matched CRS Rule: 942100 | Score: 10 | Disruptive Action: block (Phase 2)")
     cur.execute("""
     UPDATE normalized_events
     SET waf_txn_id = ?,
@@ -517,8 +635,8 @@ def run_local_terminal_demo():
         sample_corr_id
     ))
 
-    print(f"\n[Step 3: Backend Application Oracle & Cross-Tier Correlation]")
-    print(f" -> Backend Effect: False (Query never touched DB) | Verdict: PASS (Cell: TP_B)")
+    print("\n[Step 3: Backend Application Oracle & Cross-Tier Correlation]")
+    print(" -> Backend Effect: False (Query never touched DB) | Verdict: PASS (Cell: TP_B)")
     cur.execute("""
     UPDATE normalized_events
     SET app_received = ?,
@@ -574,12 +692,12 @@ if __name__ == "__main__":
             print("[+] Connection Status: ONLINE (Successfully connected to event-db)")
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT table_name FROM information_schema.tables 
+                    SELECT table_name FROM information_schema.tables
                     WHERE table_schema = 'public';
                 """)
                 tables = [r["table_name"] for r in cur.fetchall()]
             print(f"[+] Existing Tables  : {tables if tables else 'None (Empty Database)'}")
-            
+
             if "--init" in sys.argv:
                 init_db()
             elif "normalized_events" in tables:

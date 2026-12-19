@@ -7,10 +7,8 @@ import pandas as pd
 
 # Import shared styling
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-try:
-    from styles import apply_academic_styling
-except ImportError:
-    apply_academic_styling = lambda: None
+from styles import apply_academic_styling
+from data_loader import load_dashboard_data, resolve_policy_metadata
 
 st.set_page_config(page_title="Case Explorer - WAFBench", layout="wide", initial_sidebar_state="expanded")
 apply_academic_styling()
@@ -219,36 +217,9 @@ st.markdown("""
 # Data Loading & Corpus Case Mapping Logic
 # -----------------------------------------------------------------------------
 def load_data():
-    """
-    Loads telemetry events from PostgreSQL event-db if reachable;
-    otherwise falls back automatically to sample_events.json (Demo Mode).
-    Preserves exact return format expected by evaluation suite.
-    """
-    try:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-        conn = psycopg2.connect(
-            host=os.getenv("EVENT_DB_HOST", "localhost"),
-            port=int(os.getenv("EVENT_DB_PORT", "5432")),
-            dbname=os.getenv("EVENT_DB_NAME", "wafbench_events"),
-            user=os.getenv("EVENT_DB_USER", "telemetry_user"),
-            password=os.getenv("EVENT_DB_PASSWORD", "telemetry_secret_pass"),
-            cursor_factory=RealDictCursor,
-            connect_timeout=2
-        )
-        query = "SELECT * FROM normalized_events ORDER BY id DESC LIMIT 500;"
-        events_df = pd.read_sql(query, conn)
-        conn.close()
-        if events_df is not None and not events_df.empty:
-            return events_df
-    except Exception:
-        pass
-
-    sample_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sample_events.json")
-    if os.path.exists(sample_file):
-        with open(sample_file, "r", encoding="utf-8") as f:
-            return pd.DataFrame(json.load(f))
-    return pd.DataFrame()
+    """Loads telemetry events via shared data_loader without LIMIT 500."""
+    df_loaded, is_demo_mode, metrics_cfg = load_dashboard_data(ascending=False)
+    return df_loaded, is_demo_mode, metrics_cfg
 
 
 def load_corpus_cases():
@@ -257,9 +228,13 @@ def load_corpus_cases():
     Returns list of parsed test cases with metadata.
     """
     base_dirs = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "corpus", "cases"),
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "corpus", "cases"),
-        "/home/hackertit/CODE_PROJECT/WAF/WAF_USTH/corpus/cases",
+        d for d in [
+            os.getenv("WAFBENCH_CORPUS_DIR", "").strip(),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "corpus", "cases"),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "corpus", "cases"),
+            "/corpus/cases",
+        ]
+        if d
     ]
     cases_dir = None
     for d in base_dirs:
@@ -340,14 +315,15 @@ def get_family_badge(family_str: str) -> str:
 
 
 # Load Datasets
-df = load_data()
+df, is_demo, metrics_cfg = load_data()
+meta = resolve_policy_metadata(metrics_cfg)
 corpus_cases = load_corpus_cases()
 corpus_map = {str(c.get("case_id", "")): c for c in corpus_cases}
 
 # -----------------------------------------------------------------------------
 # Academic Header Bar
 # -----------------------------------------------------------------------------
-st.markdown("""
+st.markdown(f"""
 <div class="academic-header">
     <div style="font-size: 1.65rem; font-weight: 600; margin: 0 0 4px 0;">
         Multi-Dimensional Case Explorer
@@ -356,14 +332,17 @@ st.markdown("""
         Filter, search, and drill down into evaluation test cases by vulnerability class, CRS rule ID, and execution state.
     </div>
     <div class="academic-badge-row">
-        <span class="academic-badge">Corpus Inventory: 32 Cases</span>
-        <span class="academic-badge">Target Profile: C0 Baseline</span>
-        <span class="academic-badge">ModSecurity v3 + OWASP CRS v4.0.0</span>
-        <span class="academic-badge">Inbound Threshold: 5</span>
+        <span class="academic-badge">Corpus Inventory: {len(corpus_cases)} Cases</span>
+        <span class="academic-badge">Target Profile: {html.escape(meta['config_revision'])}</span>
+        <span class="academic-badge">ModSecurity v3 + OWASP CRS {html.escape(meta['crs_version'])} (PL{html.escape(meta['paranoia_level'])})</span>
+        <span class="academic-badge">Inbound Threshold: {html.escape(meta['inbound_threshold'])}</span>
         <span class="academic-badge">Evaluation States: Direct / DetectionOnly / Blocking</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
+
+if is_demo:
+    st.warning("DEMO MODE ACTIVE: PostgreSQL event-db is unreachable or empty. Displaying offline reference dataset (sample_events.json).")
 
 
 if not df.empty:
@@ -630,7 +609,7 @@ if not df.empty:
     # Tab 2: Tabular Telemetry View
     with tab_table:
         display_cols = [
-            "case_id", "family_id", "state", "method", "endpoint", 
+            "case_id", "family_id", "state", "method", "endpoint",
             "client_status", "root_rule_id", "inbound_score", "verdict", "metric_cell"
         ]
         st.dataframe(filtered[[c for c in display_cols if c in filtered.columns]], use_container_width=True)

@@ -121,7 +121,7 @@ def apply_academic_styling():
         /* -------------------------------------------------------------
            2. Sleek, Compact Pinned Sidebar (200px) & Top Bar
            ------------------------------------------------------------- */
-        
+
         /* Fixed 200px sidebar width & rigid boundary */
         section[data-testid="stSidebar"],
         section#stSidebar,
@@ -157,14 +157,14 @@ def apply_academic_styling():
             display: none !important;
             pointer-events: none !important;
         }
-        
+
         /* Top bar / header styling */
         [data-testid="stHeader"],
         header[data-testid="stHeader"] {
             background-color: var(--surface-bg) !important;
             border-bottom: 1px solid var(--border-subtle) !important;
         }
-            
+
         /* Suppress sidebar collapse triggers */
         [data-testid="stSidebarCollapseButton"],
         button[aria-label="Collapse sidebar"],
@@ -344,7 +344,7 @@ def apply_academic_styling():
         /* -------------------------------------------------------------
            3. Crisp Light Academic Cards & Containers
            ------------------------------------------------------------- */
-        
+
         /* Academic title card */
         .academic-header {
             padding: 1.25rem 1.5rem;
@@ -531,7 +531,7 @@ def apply_academic_styling():
         /* -------------------------------------------------------------
            5. Controls, Buttons & Micro-Interactions (Animate UI)
            ------------------------------------------------------------- */
-        
+
         /* Secondary & Standard Buttons */
         div[data-testid="stButton"] > button,
         .stButton > button,

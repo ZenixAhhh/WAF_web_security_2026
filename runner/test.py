@@ -25,7 +25,8 @@ from oracle.sqli_oracle import check_sqli_backend_effect, get_fixture_counts
 from oracle.xss_lfi_ssrf_oracle import (
     check_xss_reflection, check_lfi_file_disclosure, check_ssrf_mock_access, get_mock_logs, xss_probe_for
 )
-from oracle.validity_oracle import classify_validity, assign_metric_cell
+from oracle.validity_oracle import classify_validity
+from telemetry.correlation import correlate_event
 from latency import LatencyProfiler
 from report import (
     apply_baseline_gate, mark_flaky, calculate_metrics, export_csv, export_summary_csv, print_summary
@@ -64,49 +65,17 @@ GATEWAY_URL = os.getenv("GATEWAY_URL", f"http://127.0.0.1:{setting('GATEWAY_PORT
 
 STATES = ["Direct-to-App", "DetectionOnly", "Blocking"]
 ENGINE_FOR_STATE = {"DetectionOnly": "DetectionOnly", "Blocking": "On"}
-REPETITIONS = 10
+REPETITIONS = 3
 FIXTURE = {"users": 3, "articles": 3, "sessions": 0}
 REQUIRED_FIELDS = ("case_id", "family", "label", "endpoint", "method")
 
 
 def apply_gateway_profile(profile: str) -> tuple:
     """
-    Applies the specified WAF profile (Spec 2.0 / Tuning):
-    - 'c0_baseline': Baseline exclusions (empty/comments only).
-    - 'c1_tuned': Injects surgical exclusions from exclusions_c1.conf.
-    Then reloads nginx (local WAF_LOCAL_RELOAD_CMD or inside wb-gateway).
+    Applies the specified WAF profile ('c0_baseline' or 'c1_tuned') declaratively
+    via container environment recreation or local Nginx configuration.
     """
-    if profile == "c1_tuned":
-        c1_file = os.path.join(REPO_DIR, "gateway", "modsec", "rules", "exclusions_c1.conf")
-        content = ""
-        if os.path.exists(c1_file):
-            with open(c1_file, "r", encoding="utf-8") as f:
-                content = f.read()
-    else:
-        content = "# C0 Baseline (No exclusions active)\n"
-
-    local_excl = os.getenv("WAF_LOCAL_EXCLUSIONS_CONF")
-    if local_excl:
-        os.makedirs(os.path.dirname(local_excl), exist_ok=True)
-        with open(local_excl, "w", encoding="utf-8") as f:
-            f.write(content.rstrip() + "\n")
-        ok, err = manager._run_local_reload()
-        if not ok:
-            return False, f"Local nginx reload failed: {err}"
-        return True, f"Profile '{profile}' active (local)"
-
-    rc, _, err = manager.docker_exec(
-        "wb-gateway",
-        ["sh", "-c", f"cat << 'EOF' > /etc/modsecurity.d/rules/exclusions.conf\n{content}\nEOF"],
-        user="root",
-    )
-    if rc != 0:
-        return False, f"Failed to inject {profile} exclusions: {err}"
-
-    rc, _, err = manager.docker_exec("wb-gateway", ["nginx", "-s", "reload"], user="root")
-    if rc != 0:
-        return False, f"Nginx reload failed: {err}"
-    return True, f"Profile '{profile}' active"
+    return manager.configure_gateway(profile=profile)
 
 
 def load_all_cases() -> list:
@@ -131,7 +100,11 @@ def check_health(base_url: str) -> tuple:
         return False, f"/health unreachable: {e}"
     if r.status_code != 200:
         return False, f"/health returned {r.status_code}"
-    if "CONNECTED" not in r.text:
+    try:
+        ready = r.json().get("db") == "CONNECTED"
+    except (AttributeError, ValueError):
+        ready = False
+    if not ready:
         return False, "/health reports database not connected"
     return True, ""
 
@@ -139,12 +112,20 @@ def check_health(base_url: str) -> tuple:
 def trigger_reset(direct_url: str, profiler: LatencyProfiler) -> tuple:
     start = time.perf_counter()
     try:
-        r = requests.post(f"{direct_url}/health/reset", timeout=5.0)
+        r = requests.post(f"{direct_url}/health/reset", headers={**manager.reset_headers(), "X-Request-ID": str(uuid.uuid4())}, timeout=5.0, allow_redirects=False)
     except Exception as e:
         return False, f"reset failed: {e}"
-    profiler.record_reset((time.perf_counter() - start) * 1000)
+    duration_ms = (time.perf_counter() - start) * 1000
+    profiler.record_reset(duration_ms)
     if r.status_code != 200:
         return False, f"reset returned {r.status_code}"
+    try:
+        if r.json().get("success") is not True:
+            return False, "Reset was not acknowledged"
+    except (ValueError, AttributeError):
+        return False, "Malformed fixture acknowledgement"
+    if duration_ms > profiler.reset_limit_ms:
+        return False, f"reset exceeded {profiler.reset_limit_ms}ms gate ({duration_ms:.1f}ms)"
     return True, ""
 
 
@@ -175,7 +156,7 @@ def run_oracle(case: dict, client_res: dict, correlation_id: str) -> dict:
         return check_lfi_file_disclosure(client_res)
     if family == "SSRF":
         return check_ssrf_mock_access(correlation_id)
-    return {"backend_effect": False, "observation": f"No oracle for family {family}"}
+    return {"backend_effect": None, "observation": f"No oracle for family {family}"}
 
 
 def git_commit() -> str:
@@ -189,14 +170,14 @@ def gateway_settings() -> str:
     local_main = os.getenv("WAF_LOCAL_MAIN_CONF")
     if local_main and os.path.exists(local_main):
         with open(local_main, "r", encoding="utf-8") as fp:
-            m = [l.strip() for l in fp if l.strip().startswith("SecRuleEngine")]
+            m = [line.strip() for line in fp if line.strip().startswith("SecRuleEngine")]
         engine_line = m[0] if m else "SecRuleEngine unknown"
         return f"LOCAL_GATEWAY; {engine_line}; PL=1; INBOUND=5; OUTBOUND=4"
     rc, out, _ = manager.docker_exec(manager.GATEWAY_CONTAINER, ["printenv"])
     if rc != 0:
         return "unavailable"
-    keys = ("MODSEC_RULE_ENGINE", "PARANOIA", "BLOCKING_PARANOIA", "ANOMALY_INBOUND", "ANOMALY_OUTBOUND")
-    pairs = [l for l in out.splitlines() if l.split("=", 1)[0] in keys]
+    keys = ("WAF_RULE_ENGINE", "WAF_PROFILE", "CRS_PARANOIA_LEVEL", "CRS_INBOUND_ANOMALY_THRESHOLD", "CRS_OUTBOUND_ANOMALY_THRESHOLD")
+    pairs = [line for line in out.splitlines() if line.split("=", 1)[0] in keys]
     return "; ".join(sorted(pairs))
 
 
@@ -232,6 +213,15 @@ def parse_args():
 
 def run_experiment_batch():
     args = parse_args()
+    if args.reps < 1:
+        sys.exit("At least one repetition is required")
+    if args.output_prefix:
+        prefix = args.output_prefix
+        if prefix != os.path.basename(prefix) or prefix in (".", ".."):
+            sys.exit("Invalid output prefix")
+        if any(os.path.exists(os.path.join(RUNNER_DIR, "results", prefix + ext))
+               for ext in (".csv", "_meta.csv", "_summary.csv")):
+            sys.exit("Refusing to overwrite an existing run")
     cases = load_all_cases()
     if args.holdout_only:
         cases = [c for c in cases if c["case_id"].startswith("HOLD-")]
@@ -259,7 +249,7 @@ def run_experiment_batch():
 
     mgr = RequestManager()
     profiler = LatencyProfiler()
-    batch_id = f"batch_{int(time.time())}"
+    batch_id = f"batch_{uuid.uuid4().hex}"
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
     results = []
 
@@ -268,17 +258,19 @@ def run_experiment_batch():
     if not ok:
         print(f"[!] Target app is NOT ready at {DIRECT_URL}: {reason}")
         print("[!] Make sure the Docker environment is running (`make up`).")
-        return
+        sys.exit(1)
 
     # Activate Gateway Profile (Baseline C0 vs Tuned C1)
     if any(s != "Direct-to-App" for s in states):
         prof_ok, prof_msg = apply_gateway_profile(args.profile)
         print(f"[*] Gateway Profile [{args.profile.upper()}]: {'READY' if prof_ok else 'WARN: ' + prof_msg}")
 
+        if not prof_ok:
+            sys.exit("Profile not verified")
+
     audit_source = manager.resolve_audit_source() if any(s != "Direct-to-App" for s in states) else "n/a"
     print(f"[*] WAF audit source: {audit_source}")
 
-    is_environment_dirty = True
 
     try:
         for state in states:
@@ -291,13 +283,16 @@ def run_experiment_batch():
                 mode_ok, mode_reason = prepare_state(state)
                 print(f"  [mode] {'OK' if mode_ok else 'FAILED'}: {mode_reason}")
 
+            if not mode_ok:
+                sys.exit("WAF mode not verified")
             for case in cases:
-                is_stateful = case.get("method", "GET").upper() in ("POST", "PUT", "DELETE", "PATCH")
                 is_benign = case.get("label") in ("benign", "edge")
 
                 # Re-check the mode before each case so a silent change is caught early
                 if is_waf:
                     mode_ok, mode_reason = mode_canary(GATEWAY_URL, state)
+                    if not mode_ok:
+                        sys.exit("WAF mode changed or could not be verified")
 
                 for rep in range(1, args.reps + 1):
                     correlation_id = str(uuid.uuid4())
@@ -306,17 +301,15 @@ def run_experiment_batch():
                     health_ok, health_reason = check_health(DIRECT_URL)
                     preconditions.update(health_ok=health_ok, health_reason=health_reason)
 
-                    # Dirty-State Resetting (Spec 2.0 / Performance Optimization):
-                    # Only reset database fixtures when previous requests modified backend state.
-                    if is_environment_dirty:
-                        reset_ok, fixture_reason = trigger_reset(DIRECT_URL, profiler)
-                        if reset_ok:
-                            reset_ok, fixture_reason = verify_fixture()
-                        is_environment_dirty = False
-                    else:
-                        reset_ok, fixture_reason = True, "Clean State Preserved (Stateless Fast Path)"
-                    preconditions.update(fixture_verified=reset_ok, fixture_reason=fixture_reason)
-                    reset_ms = profiler.reset_times[-1] if profiler.reset_times else None
+                    if not health_ok:
+                        sys.exit(f"Health check failed: {health_reason}")
+                    reset_ok, fixture_reason = trigger_reset(DIRECT_URL, profiler)
+                    if reset_ok:
+                        reset_ok, fixture_reason = verify_fixture()
+                    if not reset_ok:
+                        sys.exit(f"Fixture verification failed: {fixture_reason}")
+                    preconditions.update(fixture_verified=True)
+                    reset_ms = profiler.reset_times[-1]
 
                     client_res = mgr.send_request(target_url, case, correlation_id)
                     profiler.record_request(state, client_res.get("latency_ms"))
@@ -324,28 +317,31 @@ def run_experiment_batch():
                     waf_data = None
                     client_status = client_res.get("status_code")
                     if is_waf:
+                        inbound_thresh = int(setting("CRS_INBOUND_ANOMALY_THRESHOLD", "5"))
+                        outbound_thresh = int(setting("CRS_OUTBOUND_ANOMALY_THRESHOLD", "4"))
                         waf_data = find_waf_evidence(
                             correlation_id,
-                            timeout=0.45,
+                            timeout=float(setting("CORRELATION_TIMEOUT_S", "5")),
                             source=audit_source,
                             client_status=client_status,
                             is_benign=is_benign,
                             state=state,
+                            inbound_threshold=inbound_thresh,
+                            outbound_threshold=outbound_thresh,
                         )
-                        if not waf_data["found"]:
-                            if client_status == 200:
-                                preconditions["seen_by_app"] = True
-                            else:
-                                preconditions["seen_by_app"] = seen_by_app(correlation_id, timeout=0.4)
-
-                    oracle_res = run_oracle(case, client_res, correlation_id)
-                    backend_effect = bool(oracle_res.get("backend_effect"))
-                    if backend_effect or is_stateful:
-                        is_environment_dirty = True
-
-                    validity_code, is_valid, reason = classify_validity(preconditions, client_res, waf_data, state)
-                    metric_cell = assign_metric_cell(state, case["label"], waf_data, client_res)
-
+                    try:
+                        oracle_res = run_oracle(case, client_res, correlation_id)
+                    except Exception as exc:
+                        oracle_res = {"backend_effect": None, "error": str(exc), "observation": "Oracle failed"}
+                    app_seen = seen_by_app(correlation_id, timeout=0.4, client_res=client_res)
+                    preconditions["seen_by_app"] = app_seen
+                    validity, _, reason = classify_validity(preconditions, client_res, waf_data, state)
+                    decision = correlate_event(
+                        {"correlation_id": correlation_id, "label": case["label"], "validity": validity,
+                         "invalid_reason": reason, "client_status": client_status, "app_received": app_seen},
+                        waf_data, oracle_res, state)
+                    validity_code, metric_cell = decision["validity"], decision["metric_cell"]
+                    backend_effect = decision["backend_effect"]
                     waf = waf_data or {}
                     record = {
                         "batch_id": batch_id,
@@ -362,6 +358,7 @@ def run_experiment_batch():
                         "client_status": client_res.get("status_code"),
                         "latency_ms": round(client_res["latency_ms"], 2) if client_res.get("latency_ms") else None,
                         "reset_ms": round(reset_ms, 2) if reset_ms else None,
+                        "reset_gate_exceeded": bool(reset_ms and reset_ms > profiler.reset_limit_ms),
                         "request_sha256": client_res.get("request_sha256"),
                         "backend_effect": backend_effect,
                         "oracle_observation": oracle_res.get("observation"),
@@ -371,7 +368,12 @@ def run_experiment_batch():
                         "anomaly_score": waf.get("anomaly_score"),
                         "waf_http_code": waf.get("waf_http_code"),
                         "validity": validity_code,
-                        "invalid_reason": None if is_valid else reason,
+                        "invalid_reason": decision["invalid_reason"],
+                        "app_received": True if app_seen else None,
+                        "disruptive_action": waf.get("disruptive_action"),
+                        "raw_log_ref": waf.get("raw_log_ref"),
+                        "waf_engine_mode": waf.get("waf_engine_mode"),
+                        "waf_txn_id": waf.get("waf_txn_id"),
                         "metric_cell": metric_cell,
                     }
                     results.append(record)
@@ -387,8 +389,7 @@ def run_experiment_batch():
     if not results:
         return
 
-    if "Direct-to-App" in states:
-        results = apply_baseline_gate(results, cases)
+    results = apply_baseline_gate(results, cases)
     results = mark_flaky(results)
 
     results_dir = os.path.join(RUNNER_DIR, "results")
@@ -405,13 +406,15 @@ def run_experiment_batch():
         "started": started,
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "commit": git_commit(),
-        "gateway_env": gateway_settings(),
+        "gateway_env_after_restore": gateway_settings(),
         "audit_source": audit_source,
         "states": "|".join(states),
         "repetitions": args.reps,
         "cases": len(cases),
         "direct_url": DIRECT_URL,
         "gateway_url": GATEWAY_URL,
+        "reset_violations": latency.get("reset_violations", 0),
+        "reset_gate_passed": latency.get("reset_gate_passed", True),
     }
     pd.DataFrame(list(meta.items()), columns=["key", "value"]).to_csv(
         os.path.join(results_dir, f"{prefix}_meta.csv"), index=False
@@ -429,13 +432,18 @@ def run_experiment_batch():
         print(f"Holdout RPR = {rpr}% ({hold_pass} / {len(hold_rows)})")
 
     cfg_rev = "C1" if args.profile == "c1_tuned" else "C0"
+    if not args.no_sync and not sync_csv_to_event_db:
+        sys.exit("Database sync unavailable. CSV retained.")
     if sync_csv_to_event_db and not args.no_sync:
         try:
             print("[*] Synchronizing benchmark records to PostgreSQL event-db...")
-            sync_csv_to_event_db(csv_path, config_revision=cfg_rev, regression_pass_rate=rpr)
+            if not sync_csv_to_event_db(csv_path, config_revision=cfg_rev, regression_pass_rate=rpr):
+                sys.exit("Synchronization failed, CSV retained")
         except Exception as e:
-            print(f"[-] Event-DB sync skipped or failed: {e}")
+            sys.exit(f"Synchronization failed: {e}")
 
+    if metrics.get("invalid") or metrics.get("inconclusive"):
+        sys.exit("Batch has excluded rows. Review CSV before reporting.")
     print("\n[OK] Batch run complete!")
 
 

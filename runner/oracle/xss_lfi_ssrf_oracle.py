@@ -72,9 +72,15 @@ def get_mock_logs(correlation_id: str = None) -> list:
     url = f"{MOCK_INTERNAL_URL}/logs"
     if correlation_id:
         url += f"?correlation_id={correlation_id}"
-    rc, out, err = docker_exec(MOCK_CONTAINER, ["wget", "-qO-", url])
+    node_script = (
+        f"fetch({json.dumps(url)})"
+        ".then(r=>{if(!r.ok)process.exit(1);return r.text()})"
+        ".then(t=>process.stdout.write(t))"
+        ".catch(()=>process.exit(1))"
+    )
+    rc, out, err = docker_exec(MOCK_CONTAINER, ["node", "-e", node_script])
     if rc != 0:
-        raise RuntimeError((err or out).strip() or f"wget exited {rc}")
+        raise RuntimeError((err or out).strip() or f"mock log fetch exited {rc}")
     # Filter out administrative endpoints (/logs, /health, /reset); keep only application mock traffic
     return [e for e in json.loads(out) if not e.get("path", "").startswith(("/logs", "/health", "/reset"))]
 
@@ -86,7 +92,7 @@ def check_ssrf_mock_access(correlation_id: str) -> dict:
     try:
         logs = get_mock_logs(correlation_id)
     except Exception as e:
-        return {"backend_effect": False, "observation": f"Could not query mock logs: {e}"}
+        return {"backend_effect": None, "error": str(e), "observation": f"Could not query mock logs: {e}"}
 
     sensitive_hit = any(entry.get("path", "").startswith("/metadata") for entry in logs)
     return {

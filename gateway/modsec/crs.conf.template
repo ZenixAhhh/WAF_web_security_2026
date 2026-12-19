@@ -1,0 +1,14 @@
+# ==============================================================================
+# OWASP Core Rule Set (CRS v4.0.0) Parameter Template
+# ==============================================================================
+
+SecAction \
+    "id:900000,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:tx.blocking_paranoia_level=${CRS_PARANOIA_LEVEL},\
+    setvar:tx.detection_paranoia_level=${CRS_PARANOIA_LEVEL},\
+    setvar:tx.inbound_anomaly_score_threshold=${CRS_INBOUND_ANOMALY_THRESHOLD},\
+    setvar:tx.outbound_anomaly_score_threshold=${CRS_OUTBOUND_ANOMALY_THRESHOLD}"

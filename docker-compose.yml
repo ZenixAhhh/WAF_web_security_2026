@@ -8,16 +8,16 @@ services:
       context: ./gateway
       dockerfile: Dockerfile
     ports:
-      - "${GATEWAY_PORT:-8080}:80"
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:80"
     environment:
       - WAF_RULE_ENGINE=${WAF_RULE_ENGINE:-DetectionOnly}
+      - WAF_PROFILE=${WAF_PROFILE:-c0_baseline}
       - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
       - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
       - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
       - BACKEND_HOST=vulnerable-app
       - BACKEND_PORT=3000
-      - DASHBOARD_HOST=dashboard
-      - DASHBOARD_PORT=8501
+      - MANUAL_MODE=1
     volumes:
       - waf_audit_logs:/var/log/modsec
     networks:
@@ -30,7 +30,7 @@ services:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 3
+      retries: 12
       start_period: 5s
     restart: unless-stopped
 
@@ -45,14 +45,24 @@ services:
     # Port 8001 bound EXCLUSIVELY to Loopback 127.0.0.1 for Test Runner Direct Baseline
     ports:
       - "127.0.0.1:${DIRECT_APP_PORT:-8001}:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     environment:
       - PORT=3000
+      - ALLOW_EXTERNAL_EGRESS=false
       - DB_HOST=app-db
       - DB_PORT=5432
       - DB_NAME=${APP_DB_NAME:-vulnerable_db}
       - DB_USER=${APP_DB_USER:-app_user}
       - DB_PASSWORD=${APP_DB_PASSWORD:-app_secret_pass}
       - MOCK_SERVICE_URL=http://mock-internal:8080
+      - APP_ACCESS_LOG_FILE=/var/log/app/access.log
+      - RESET_AUTH_TOKEN=${RESET_AUTH_TOKEN:-}
+    volumes:
+      - app_access_logs:/var/log/app
     networks:
       - frontend-net
       - backend-net
@@ -62,10 +72,10 @@ services:
       mock-internal:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health || exit 1"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 3s
       timeout: 2s
-      retries: 5
+      retries: 12
       start_period: 5s
     restart: unless-stopped
 
@@ -74,7 +84,7 @@ services:
   # ============================================================================
   app-db:
     container_name: wb-app-db
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       - POSTGRES_DB=${APP_DB_NAME:-vulnerable_db}
       - POSTGRES_USER=${APP_DB_USER:-app_user}
@@ -86,10 +96,10 @@ services:
     networks:
       - backend-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${APP_DB_USER:-app_user} -d ${APP_DB_NAME:-vulnerable_db}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${APP_DB_USER:-app_user} -d ${APP_DB_NAME:-vulnerable_db}"]
       interval: 3s
       timeout: 2s
-      retries: 5
+      retries: 12
       start_period: 5s
     restart: unless-stopped
 
@@ -101,13 +111,18 @@ services:
     build:
       context: ./mock-internal
       dockerfile: Dockerfile
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     networks:
       - backend-net
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 3s
       timeout: 2s
-      retries: 5
+      retries: 12
       start_period: 3s
     restart: unless-stopped
 
@@ -117,15 +132,19 @@ services:
   telemetry-worker:
     container_name: wb-telemetry
     build:
-      context: ./telemetry
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: telemetry/Dockerfile
     volumes:
       - waf_audit_logs:/var/log/modsec:ro
+      - app_access_logs:/var/log/app:ro
     environment:
       - LOG_FILE_PATH=/var/log/modsec/audit.log
+      - APP_LOG_FILE_PATH=/var/log/app/access.log
+      - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
       - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
       - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
       - CORRELATION_TIMEOUT_S=${CORRELATION_TIMEOUT_S:-5}
+      - CRS_VERSION=v4.31.0
       - EVENT_DB_HOST=event-db
       - EVENT_DB_PORT=5432
       - EVENT_DB_NAME=${EVENT_DB_NAME:-wafbench_events}
@@ -136,6 +155,12 @@ services:
     depends_on:
       event-db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/tmp/wafbench-alive').st_mtime > 15)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
     restart: unless-stopped
 
   # ============================================================================
@@ -143,7 +168,7 @@ services:
   # ============================================================================
   event-db:
     container_name: wb-event-db
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     ports:
       - "127.0.0.1:${EVENT_DB_PORT:-5432}:5432"
     environment:
@@ -156,10 +181,10 @@ services:
     networks:
       - logging-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${EVENT_DB_USER:-telemetry_user} -d ${EVENT_DB_NAME:-wafbench_events}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${EVENT_DB_USER:-telemetry_user} -d ${EVENT_DB_NAME:-wafbench_events}"]
       interval: 3s
       timeout: 2s
-      retries: 5
+      retries: 12
       start_period: 5s
     restart: unless-stopped
 
@@ -169,13 +194,19 @@ services:
   dashboard:
     container_name: wb-dashboard
     build:
-      context: ./dashboard
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: dashboard/Dockerfile
     ports:
-      - "${DASHBOARD_PORT:-8501}:8501"
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
     volumes:
-      - ./dashboard:/app
+      - ./corpus:/app/corpus:ro
     environment:
+      - WAF_GATEWAY_URL=http://waf-gateway:80
+      - WAFBENCH_CORPUS_DIR=/app/corpus/cases
+      - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
+      - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
+      - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
+      - CRS_VERSION=v4.31.0
       - EVENT_DB_HOST=event-db
       - EVENT_DB_PORT=5432
       - EVENT_DB_NAME=${EVENT_DB_NAME:-wafbench_events}
@@ -186,6 +217,11 @@ services:
     depends_on:
       event-db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
     restart: unless-stopped
 
 # ==============================================================================
@@ -195,6 +231,8 @@ networks:
   # Ingress network connecting WAF Gateway and Vulnerable App
   frontend-net:
     driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   # Completely isolated backend network (App, App-DB, Mock-Service; Gateway cannot access directly)
   backend-net:
     driver: bridge
@@ -206,5 +244,6 @@ networks:
 
 volumes:
   waf_audit_logs:
+  app_access_logs:
   app_db_data:
   event_db_data:

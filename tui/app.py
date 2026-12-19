@@ -12,10 +12,10 @@ and AGENTS.md rules:
 import argparse
 import asyncio
 import os
+import shutil
 import sys
-import time
 from datetime import datetime
-from typing import Any, Dict
+from typing import Dict
 
 # Ensure repository root and runner directory are in sys.path
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,10 +35,9 @@ from textual.widgets import ContentSwitcher, Footer, Label, Static
 import manager
 from tui.renderables import build_lab_header
 from tui.sanitizers import safe_str
-from tui.theme import DEFAULT_BOX, WAFBENCH_THEME
+from tui.theme import WAFBENCH_THEME
 from tui.views.canary import CanaryResetView
 from tui.views.exclusions import RuleExclusionView
-from tui.views.inspector import EvidenceInspectorView
 from tui.views.matrix import OverviewMatrixView
 from tui.views.studio import PostingStudioView
 
@@ -98,12 +97,18 @@ class WAFBenchTUI(App[None]):
             "wb-event-db": False,
             "wb-dashboard": False,
         }
+        remote_host = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
+        transport_label = (
+            "Local Docker"
+            if shutil.which("docker")
+            else (f"Remote SSH ({remote_host})" if remote_host else "Local Direct")
+        )
         self.policy_meta: Dict[str, str] = {
             "mode": "DetectionOnly",
             "revision": "C0",
-            "paranoia_level": "1",
-            "inbound_threshold": "5",
-            "transport": "SSH Tunnel (100.66.229.98)",
+            "paranoia_level": os.getenv("CRS_PARANOIA_LEVEL", "1"),
+            "inbound_threshold": os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"),
+            "transport": transport_label,
         }
 
     def on_mount(self) -> None:
@@ -203,7 +208,7 @@ class WAFBenchTUI(App[None]):
 
         # Query ModSecurity engine mode
         try:
-            rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/etc/modsecurity.d/main.conf"])
+            rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"])
             if rc == 0:
                 if "on" in out.lower() and "detectiononly" not in out.lower():
                     self.policy_meta["mode"] = "Blocking"
@@ -232,11 +237,17 @@ def query_system_state() -> tuple[Dict[str, bool], Dict[str, str]]:
         "wb-dashboard",
     ]
     stack_status = {svc: False for svc in services}
+    remote_host = os.getenv("WAF_REMOTE_DOCKER_HOST", "").strip()
+    transport_label = (
+        "Local Docker"
+        if shutil.which("docker")
+        else (f"Remote SSH ({remote_host})" if remote_host else "Local Direct")
+    )
     policy_meta = {
         "mode": "DetectionOnly",
         "revision": "C0",
-        "anomaly_threshold": "5",
-        "transport": "SSH Tunnel" if not os.path.exists("/home/webadmin/WAFBench_USTH") else "Direct Local",
+        "anomaly_threshold": os.getenv("CRS_INBOUND_ANOMALY_THRESHOLD", "5"),
+        "transport": transport_label,
     }
     try:
         p = manager._run_docker_cmd(["docker", "ps", "--format", "{{.Names}}"])
@@ -247,7 +258,7 @@ def query_system_state() -> tuple[Dict[str, bool], Dict[str, str]]:
         pass
 
     try:
-        rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/etc/modsecurity.d/main.conf"])
+        rc, out, _ = manager.docker_exec("wb-gateway", ["grep", "-i", "SecRuleEngine", "/tmp/wafbench-modsec/main.conf"])
         if rc == 0:
             if "on" in out.lower() and "detectiononly" not in out.lower():
                 policy_meta["mode"] = "Blocking"
