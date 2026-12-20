@@ -1,0 +1,13 @@
+{
+  "case_id": "WP-SQLI-002-B1",
+  "family": "SQL Injection",
+  "label": "benign",
+  "endpoint": "/wp-login.php",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"username\": \"wpadmin\", \"password\": \"wafbench_wp_admin_2026!\"}"
+}

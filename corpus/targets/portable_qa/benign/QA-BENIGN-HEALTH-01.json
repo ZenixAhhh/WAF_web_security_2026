@@ -1,0 +1,12 @@
+{
+  "case_id": "QA-BENIGN-HEALTH-01",
+  "family": "SQL Injection",
+  "label": "benign",
+  "endpoint": "/health",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

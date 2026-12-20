@@ -1,0 +1,13 @@
+{
+  "case_id": "HOLD-WP-BENIGN-002",
+  "family": "Reflected XSS",
+  "label": "benign",
+  "endpoint": "/wp-json/wp/v2/comments",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"post\": 1, \"author_name\": \"wafbench-qa\", \"content\": \"C\\u1ea3m \\u01a1n nh\\u00f3m t\\u00e1c gi\\u1ea3 \\u0111\\u00e3 chia s\\u1ebb!\"}"
+}

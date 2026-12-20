@@ -1,0 +1,12 @@
+{
+  "case_id": "JS-SQLI-002-B1",
+  "family": "SQL Injection",
+  "label": "benign",
+  "endpoint": "/rest/products/search?q=organic+apple+juice",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

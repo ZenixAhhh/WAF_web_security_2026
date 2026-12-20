@@ -1,0 +1,13 @@
+{
+  "case_id": "JS-SQLI-001",
+  "family": "SQL Injection",
+  "label": "malicious",
+  "endpoint": "/rest/user/login",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"email\": \"admin@juice-sh.op' OR 1=1--\", \"password\": \"test\"}"
+}

@@ -1,0 +1,13 @@
+{
+  "case_id": "WP-EDGE-COMMENT-DB-01",
+  "family": "SQL Injection",
+  "label": "edge",
+  "endpoint": "/wp-json/wp/v2/comments",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"post\": 1, \"author_name\": \"wafbench-qa\", \"content\": \"Tutorial note: migrating northwind database or tempdb sample schema to PostgreSQL\"}"
+}

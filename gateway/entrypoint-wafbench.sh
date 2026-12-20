@@ -29,6 +29,12 @@ case "${WAF_PROFILE}" in
     c1_tuned|C1|c1)
         cp /etc/modsecurity.d/rules/exclusions_c1.conf "${RUNTIME_DIR}/active_exclusions.conf"
         ;;
+    juiceshop_c1)
+        cp /etc/modsecurity.d/rules/exclusions_juiceshop_c1.conf "${RUNTIME_DIR}/active_exclusions.conf"
+        ;;
+    wordpress_c1)
+        cp /etc/modsecurity.d/rules/exclusions_wordpress_c1.conf "${RUNTIME_DIR}/active_exclusions.conf"
+        ;;
     c0_baseline|C0|c0)
         cp /etc/modsecurity.d/rules/exclusions_c0.conf "${RUNTIME_DIR}/active_exclusions.conf"
         ;;

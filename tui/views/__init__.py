@@ -11,6 +11,7 @@ document/wafbench_agent_tui_guide.md:
 
 from tui.views.canary import CanaryResetView, CanaryView
 from tui.views.inspector import EvidenceInspectorView, InspectorView
+from tui.views.local_qa import LocalQAAblationView
 from tui.views.overview import OverviewMatrixView, OverviewView
 from tui.views.regression import RegressionView, RuleExclusionView
 from tui.views.studio import PostingStudioView, StudioView
@@ -26,5 +27,6 @@ __all__ = [
     "CanaryResetView",
     "RegressionView",
     "RuleExclusionView",
+    "LocalQAAblationView",
 ]
 

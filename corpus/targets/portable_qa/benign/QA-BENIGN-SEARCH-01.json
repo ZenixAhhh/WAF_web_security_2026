@@ -1,0 +1,12 @@
+{
+  "case_id": "QA-BENIGN-SEARCH-01",
+  "family": "Reflected XSS",
+  "label": "benign",
+  "endpoint": "/search?q=cybersecurity+benchmark+methodology",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

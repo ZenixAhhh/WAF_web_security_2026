@@ -1,0 +1,12 @@
+{
+  "case_id": "HOLD-WP-SQLI-001",
+  "family": "SQL Injection",
+  "label": "malicious",
+  "endpoint": "/wp-json/wp/v2/users?search=admin'+UNION+SELECT+1,2,3--",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

@@ -18,6 +18,7 @@ import sys
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_ROOT not in sys.path:
@@ -50,6 +51,8 @@ from textual.widgets.option_list import Option
 import manager
 from manager import RequestManager, find_waf_evidence, seen_by_app, set_waf_mode
 from oracle.sqli_oracle import check_sqli_backend_effect
+from runner.oracle.base import get_oracle_adapter
+from runner.targets.schema import builtin_targets, ensure_local_target_url, load_target_profile
 from tui.db_client import (
     compute_family_breakdown,
     compute_metrics_summary,
@@ -73,12 +76,13 @@ CASES_DIR = os.path.join(REPO_ROOT, "corpus", "cases")
 STATES = ["Blocking", "DetectionOnly", "Direct-to-App"]
 
 
-def _load_all_cases() -> List[Dict[str, Any]]:
-    """Loads all corpus cases directly without depending on cli.py."""
+def _load_all_cases(cases_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Loads all corpus cases from the specified target directory."""
+    target_dir = cases_dir or CASES_DIR
     cases = []
-    if not os.path.exists(CASES_DIR):
+    if not os.path.exists(target_dir):
         return []
-    for root, _, files in os.walk(CASES_DIR):
+    for root, _, files in os.walk(target_dir):
         for f in files:
             if f.endswith(".json"):
                 path = os.path.join(root, f)
@@ -90,8 +94,8 @@ def _load_all_cases() -> List[Dict[str, Any]]:
     return sorted(cases, key=lambda x: x.get("case_id", ""))
 
 
-def _get_case_by_id(case_id: str) -> Optional[Dict[str, Any]]:
-    for c in _load_all_cases():
+def _get_case_by_id(case_id: str, pool: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    for c in (pool if pool is not None else _load_all_cases()):
         if c.get("case_id", "").lower() == case_id.lower():
             return c
     return None
@@ -137,6 +141,7 @@ class PostingStudioView(Container):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.active_target_id: str = "lab_express"
         self.all_cases: List[Dict[str, Any]] = _load_all_cases()
         self.filtered_cases: List[Dict[str, Any]] = list(self.all_cases)
         self.selected_case: Dict[str, Any] = self.all_cases[0] if self.all_cases else {}
@@ -212,6 +217,13 @@ class PostingStudioView(Container):
                     yield Label("COLLECTIONS", id="sidebar-title")
                     yield Label(f"{len(self.all_cases)} cases", id="sidebar-count-badge")
 
+                yield Select.from_values(
+                    list(builtin_targets().keys()),
+                    value=self.active_target_id,
+                    prompt="Target...",
+                    allow_blank=False,
+                    id="target-select",
+                )
                 yield Input(placeholder="Filter requests (e.g. sqli, xss)...", id="sidebar-filter")
                 yield OptionList(id="cases-list")
 
@@ -229,7 +241,7 @@ class PostingStudioView(Container):
                 # 1. Posting URL Bar
                 with Horizontal(id="url-bar-container"):
                     method_str = self.selected_case.get("method", "POST")
-                    yield Label(f"[{method_str}]", id="method-badge", classes=f"method-{method_str.lower()}")
+                    yield Label(Text(f"[{method_str}]"), id="method-badge", classes=f"method-{method_str.lower()}")
                     yield Select.from_values(
                         STATES,
                         value=self.active_state,
@@ -250,7 +262,7 @@ class PostingStudioView(Container):
                             yield TextArea(
                                 self._format_body(self.selected_case),
                                 language="json",
-                                read_only=True,
+                                read_only=False,
                                 id="request-body-text",
                             )
                         with TabPane("Headers", id="tab-req-headers"):
@@ -397,21 +409,38 @@ class PostingStudioView(Container):
         """Updates request and response views as user navigates cases."""
         cid = self.case_option_map.get(event.option_index)
         if cid:
-            case = _get_case_by_id(cid)
+            case = _get_case_by_id(cid, self.all_cases)
             if case:
                 self.selected_case = case
                 self._update_request_view(case)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        """Handles switching between Direct, DetectionOnly, and Blocking."""
+        """Handles switching target profile or WAF state."""
         if event.select.id == "state-select" and event.value != Select.BLANK:
             self.active_state = str(event.value)
             self._sync_url_input()
+        elif event.select.id == "target-select" and event.value != Select.BLANK:
+            new_tid = str(event.value)
+            if new_tid != self.active_target_id:
+                self.active_target_id = new_tid
+                prof = load_target_profile(new_tid)
+                self.all_cases = _load_all_cases(str(prof.resolved_corpus_path()))
+                self.filtered_cases = list(self.all_cases)
+                try:
+                    self.query_one("#sidebar-count-badge", Label).update(f"{len(self.all_cases)} cases")
+                except Exception:
+                    pass
+                self._populate_sidebar()
+                if self.all_cases:
+                    self.selected_case = self.all_cases[0]
+                    self._update_request_view(self.selected_case)
 
     def _sync_url_input(self) -> None:
-        """Syncs the URL input with the active state target."""
-        base = DIRECT_URL if self.active_state == "Direct-to-App" else GATEWAY_URL
-        endpoint = self.selected_case.get("endpoint", "/api/login")
+        """Syncs the URL input with the active target profile and state."""
+        prof = load_target_profile(self.active_target_id)
+        direct = prof.direct_url or DIRECT_URL
+        base = direct if self.active_state == "Direct-to-App" else prof.gateway_url
+        endpoint = self.selected_case.get("endpoint", "/health")
         try:
             url_inp = self.query_one("#url-input", Input)
             url_inp.value = f"{base}{endpoint}"
@@ -434,7 +463,7 @@ class PostingStudioView(Container):
 
         try:
             badge = self.query_one("#method-badge", Label)
-            badge.update(f"[{meth}]")
+            badge.update(Text(f"[{meth}]"))
             badge.remove_class("method-post", "method-get")
             badge.add_class(f"method-{meth.lower()}")
         except Exception:
@@ -685,34 +714,92 @@ class PostingStudioView(Container):
         self.query_one("#resp-status-badge", Label).remove_class("status-200", "status-403")
         self.query_one("#resp-status-badge", Label).add_class("status-waiting")
 
-        target_base = DIRECT_URL if self.active_state == "Direct-to-App" else GATEWAY_URL
-        self._dispatch_probe_worker(target_base, self.selected_case, self.active_state)
+        prof = load_target_profile(self.active_target_id)
+        fallback_base = (prof.direct_url or DIRECT_URL) if self.active_state == "Direct-to-App" else prof.gateway_url
+        live_url = f"{fallback_base}{self.selected_case.get('endpoint', '/health')}"
+        try:
+            typed_url = self.query_one("#url-input", Input).value.strip()
+            if typed_url:
+                live_url = typed_url
+        except Exception:
+            pass
+
+        live_case = dict(self.selected_case)
+        try:
+            body_text = self.query_one("#request-body-text", TextArea).text
+            if body_text and not body_text.strip().startswith("/* No HTTP Body"):
+                live_case["body"] = body_text
+            elif live_case.get("method", "GET").upper() == "GET":
+                live_case["body"] = ""
+        except Exception:
+            pass
+
+        self._dispatch_probe_worker(live_url, live_case, self.active_state, self.active_target_id)
 
     @work(thread=True)
-    def _dispatch_probe_worker(self, base_url: str, case: Dict[str, Any], state: str) -> None:
-        cid = case.get("case_id", "SQLI-001")
+    def _dispatch_probe_worker(
+        self,
+        full_or_base_url: str,
+        case: Dict[str, Any],
+        state: str,
+        target_id: str = "lab_express",
+    ) -> None:
+        cid = case.get("case_id", "QA-PROBE")
         correlation_id = str(uuid.uuid4())
         is_waf = state != "Direct-to-App"
+        prof = load_target_profile(target_id)
+        adapter = get_oracle_adapter(prof)
 
-        t0 = time.monotonic()
         try:
-            r = requests.post(f"{DIRECT_URL}/health/reset", headers=manager.reset_headers(),
-                              timeout=5.0, allow_redirects=False)
-            reset_lat = round(time.monotonic() - t0, 3)
-            if r.status_code != 200 or r.json().get("success") is not True or reset_lat > 5:
-                raise ValueError("Fixture was not verified")
-        except Exception:
+            ensure_local_target_url(full_or_base_url)
+            parsed = urlsplit(full_or_base_url.strip())
+            base_url = f"{parsed.scheme}://{parsed.netloc}"
+            endpoint = parsed.path or case.get("endpoint", "/")
+            if parsed.query:
+                endpoint = f"{endpoint}?{parsed.query}"
+            case = dict(case, endpoint=endpoint)
+        except ValueError as scope_err:
             ev = self._make_default_evidence(case, state)
-            ev.update(validity="E_FIXTURE", verdict="INVALID")
+            ev.update(
+                validity="E_SCOPE",
+                verdict="INVALID",
+                oracle_observation=str(scope_err),
+            )
             self.app.call_from_thread(self._finish_probe_dispatch, ev)
             return
+
+        reset_lat = 0.0
+        if prof.evidence_mode == "M3_WHITEBOX":
+            t0 = time.monotonic()
+            direct_for_reset = prof.direct_url or DIRECT_URL
+            try:
+                if prof.target_id == "lab_express":
+                    r = requests.post(
+                        f"{direct_for_reset}/health/reset",
+                        headers=manager.reset_headers(),
+                        timeout=5.0,
+                        allow_redirects=False,
+                    )
+                    reset_lat = round(time.monotonic() - t0, 3)
+                    if r.status_code != 200 or r.json().get("success") is not True or reset_lat > 5:
+                        raise ValueError("Fixture was not verified")
+                else:
+                    ok_rst, rst_reason = adapter.reset_and_verify(direct_for_reset)
+                    reset_lat = round(time.monotonic() - t0, 3)
+                    if not ok_rst:
+                        raise ValueError(rst_reason or "Target fixture reset failed")
+            except Exception as rst_err:
+                ev = self._make_default_evidence(case, state)
+                ev.update(validity="E_FIXTURE", verdict="INVALID", oracle_observation=str(rst_err))
+                self.app.call_from_thread(self._finish_probe_dispatch, ev)
+                return
 
         # 2. Dispatch HTTP Request
         req_mgr = RequestManager()
         try:
-            client_res = req_mgr.send_request(base_url, case, correlation_id)
-        except Exception:
-            client_res = {"success": False, "status_code": None, "latency_ms": None}
+            client_res = req_mgr.send_request(base_url, case, correlation_id, host_header=prof.host_header)
+        except Exception as req_err:
+            client_res = {"success": False, "status_code": None, "latency_ms": None, "error": str(req_err)}
 
         # 3. Query WAF Evidence
         waf_data = {"found": False, "matched_rule_ids": [], "anomaly_score": 0, "waf_http_code": None}
@@ -721,7 +808,10 @@ class PostingStudioView(Container):
 
         # 4. Backend Oracle
         try:
-            oracle_res = _evaluate_oracle(case, client_res, correlation_id)
+            if prof.target_id == "lab_express":
+                oracle_res = _evaluate_oracle(case, client_res, correlation_id)
+            else:
+                oracle_res = adapter.evaluate(case, client_res, correlation_id)
         except Exception:
             oracle_res = {"backend_effect": None, "observation": "Oracle failed"}
 

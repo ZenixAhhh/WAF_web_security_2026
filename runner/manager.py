@@ -29,6 +29,7 @@ apply_dotenv_defaults()
 from telemetry import db as telemetry_db
 from telemetry.correlation import is_detected
 from telemetry.log_parser import parse_audit_record
+from runner.targets.schema import ensure_local_target_url
 
 GATEWAY_CONTAINER = os.getenv("GATEWAY_CONTAINER", "wb-gateway")
 APP_CONTAINER = os.getenv("APP_CONTAINER", "wb-app")
@@ -43,6 +44,8 @@ CANARY_ENDPOINT = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
 _ACTIVE_GATEWAY_STATE = {
     "engine": os.getenv("WAF_RULE_ENGINE", "DetectionOnly"),
     "profile": os.getenv("WAF_PROFILE", "c0_baseline"),
+    "backend_host": os.getenv("BACKEND_HOST", "vulnerable-app"),
+    "backend_port": str(os.getenv("BACKEND_PORT", "3000")),
 }
 
 
@@ -110,19 +113,27 @@ class RequestManager:
         self.session = requests.Session()
         self.timeout = timeout
 
-    def send_request(self, target_base_url: str, case_data: dict, correlation_id: str = None) -> dict:
+    def send_request(
+        self,
+        target_base_url: str,
+        case_data: dict,
+        correlation_id: str = None,
+        host_header: str = None,
+    ) -> dict:
+        target_base_url = ensure_local_target_url(target_base_url)
         if not correlation_id:
             correlation_id = str(uuid.uuid4())
 
         endpoint = case_data.get("endpoint", "")
         method = case_data.get("method", "GET").upper()
         raw_body = case_data.get("body", "")
+        effective_host = host_header or HOST_HEADER
 
         headers = {}
         for k, v in case_data.get("headers", {}).items():
-            headers[k] = v.replace("{correlation_id}", correlation_id).replace("{host}", HOST_HEADER)
+            headers[k] = v.replace("{correlation_id}", correlation_id).replace("{host}", effective_host)
         headers["X-Request-ID"] = correlation_id
-        headers["Host"] = HOST_HEADER
+        headers["Host"] = effective_host
 
         self.session.cookies.clear()
 
@@ -183,19 +194,38 @@ def _normalize_engine(engine: str) -> str:
     return engine_map.get(str(engine).strip().lower(), engine)
 
 
-def configure_gateway(engine: str = None, profile: str = None) -> tuple:
+_PROFILE_EXCLUSION_FILES = {
+    "c0_baseline": "exclusions_c0.conf",
+    "c1_tuned": "exclusions_c1.conf",
+    "juiceshop_c1": "exclusions_juiceshop_c1.conf",
+    "wordpress_c1": "exclusions_wordpress_c1.conf",
+}
+
+
+def configure_gateway(
+    engine: str = None,
+    profile: str = None,
+    backend_host: str = None,
+    backend_port: int = None,
+) -> tuple:
     """
-    Declaratively configures waf-gateway engine (DetectionOnly | On) and profile
-    (c0_baseline | c1_tuned) by recreating the container with environment variables,
-    or updating local Nginx config paths when WAF_LOCAL_* variables are set.
+    Declaratively configures waf-gateway engine (DetectionOnly | On), profile
+    (c0_baseline | c1_tuned | juiceshop_c1 | wordpress_c1), and upstream backend
+    by recreating the container with environment variables or updating local Nginx config paths.
     """
     if engine is not None:
         _ACTIVE_GATEWAY_STATE["engine"] = _normalize_engine(engine)
     if profile is not None:
         _ACTIVE_GATEWAY_STATE["profile"] = profile
+    if backend_host is not None:
+        _ACTIVE_GATEWAY_STATE["backend_host"] = str(backend_host)
+    if backend_port is not None:
+        _ACTIVE_GATEWAY_STATE["backend_port"] = str(backend_port)
 
     target_engine = _ACTIVE_GATEWAY_STATE["engine"]
     target_profile = _ACTIVE_GATEWAY_STATE["profile"]
+    target_backend_host = _ACTIVE_GATEWAY_STATE["backend_host"]
+    target_backend_port = _ACTIVE_GATEWAY_STATE["backend_port"]
 
     local_main = os.getenv("WAF_LOCAL_MAIN_CONF")
     local_excl = os.getenv("WAF_LOCAL_EXCLUSIONS_CONF")
@@ -208,7 +238,7 @@ def configure_gateway(engine: str = None, profile: str = None) -> tuple:
                 fp.write(updated)
 
         if local_excl and profile is not None:
-            src_name = "exclusions_c1.conf" if target_profile == "c1_tuned" else "exclusions_c0.conf"
+            src_name = _PROFILE_EXCLUSION_FILES.get(target_profile, "exclusions_c0.conf")
             src_path = os.path.join(REPO_DIR, "gateway", "modsec", "rules", src_name)
             excl_content = ""
             if os.path.exists(src_path):
@@ -225,6 +255,8 @@ def configure_gateway(engine: str = None, profile: str = None) -> tuple:
         "env",
         f"WAF_RULE_ENGINE={target_engine}",
         f"WAF_PROFILE={target_profile}",
+        f"BACKEND_HOST={target_backend_host}",
+        f"BACKEND_PORT={target_backend_port}",
         "docker",
         "compose",
         "up",
@@ -248,11 +280,12 @@ def set_waf_mode(engine: str) -> tuple:
     return configure_gateway(engine=engine)
 
 
-def wait_gateway_ready(gateway_url: str, timeout: float = 10.0) -> bool:
+def wait_gateway_ready(gateway_url: str, timeout: float = 10.0, health_path: str = "/health") -> bool:
+    ensure_local_target_url(gateway_url)
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            r = requests.get(f"{gateway_url}/health", headers={"Host": HOST_HEADER}, timeout=2.0)
+            r = requests.get(f"{gateway_url}{health_path}", headers={"Host": HOST_HEADER}, timeout=2.0)
             if r.status_code == 200:
                 return True
         except Exception:

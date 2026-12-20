@@ -38,6 +38,7 @@ from tui.sanitizers import safe_str
 from tui.theme import WAFBENCH_THEME
 from tui.views.canary import CanaryResetView
 from tui.views.exclusions import RuleExclusionView
+from tui.views.local_qa import LocalQAAblationView
 from tui.views.matrix import OverviewMatrixView
 from tui.views.studio import PostingStudioView
 
@@ -46,6 +47,7 @@ VIEW_NAMES = {
     "view2": "View 2: Three-State Execution Matrix",
     "view3": "View 3: Live Canary & Fast Reset Gate (UC-01 & UC-03)",
     "view4": "View 4: C0 Baseline vs C1 Rule Exclusions (Table 4.4)",
+    "view5": "View 5: Local Pre-Release QA, Benign HAR Replay & 4-Tier Ablation",
 }
 
 
@@ -71,12 +73,14 @@ class WAFBenchTUI(App[None]):
         Binding("2", "switch_view('view2')", "[2] 3-State Matrix", priority=True),
         Binding("3", "switch_view('view3')", "[3] Canary & Reset", priority=True),
         Binding("4", "switch_view('view4')", "[4] C0 vs C1 Exclusions", priority=True),
+        Binding("5", "switch_view('view5')", "[5] Local QA & Ablation", priority=True),
         Binding("b", "trigger_burst", "[B] Burst Wave", priority=True),
         Binding("e", "trigger_export", "[E] Export CSV", priority=True),
         Binding("f1", "switch_view('view1')", show=False, priority=True),
         Binding("f2", "switch_view('view2')", show=False, priority=True),
         Binding("f3", "switch_view('view3')", show=False, priority=True),
         Binding("f4", "switch_view('view4')", show=False, priority=True),
+        Binding("f5", "switch_view('view5')", show=False, priority=True),
         Binding("r", "refresh_status", "[R] Refresh", priority=True),
         Binding("q", "clean_quit", "[Q] Quit", priority=True),
         Binding("f12", "command_palette", "Setting", show=False, priority=True),
@@ -129,6 +133,7 @@ class WAFBenchTUI(App[None]):
                 yield OverviewMatrixView(id="view2")
                 yield CanaryResetView(id="view3")
                 yield RuleExclusionView(id="view4")
+                yield LocalQAAblationView(id="view5")
 
         yield Static(self._format_status_bar(self.initial_view), id="status-bar-widget")
         with Vertical(id="bottom-bar-container"):
@@ -142,7 +147,7 @@ class WAFBenchTUI(App[None]):
         msg_suffix = f"  |  [yellow]{safe_str(extra_msg)}[/yellow]" if extra_msg else ""
         return (
             f"[bold cyan]ACTIVE VIEW:[/] [bold white]{view_title}[/]  |  "
-            f"[dim]Keys: [1-4] Switch Views | [R] Refresh | [Q] Quit[/dim]{msg_suffix}"
+            f"[dim]Keys: [1-5] Switch Views | [R] Refresh | [Q] Quit[/dim]{msg_suffix}"
         )
 
     def action_switch_view(self, view_id: str) -> None:
@@ -195,16 +200,50 @@ class WAFBenchTUI(App[None]):
             pass
 
     def refresh_telemetry_status(self) -> None:
-        """Queries Docker/HTTP health status for the 7 microservices."""
+        """Queries Docker or live loopback HTTP/PostgreSQL health status for the 7 microservices."""
         services = ["wb-gateway", "wb-app", "wb-app-db", "wb-mock", "wb-telemetry", "wb-event-db", "wb-dashboard"]
+        docker_ok = False
         try:
-            p = manager._run_docker_cmd(["docker", "ps", "--format", "{{.Names}}"])
-            running_names = set(p.stdout.decode().splitlines()) if p.returncode == 0 else set()
-            for svc in services:
-                self.stack_status[svc] = svc in running_names
+            p = manager._run_docker_cmd(["docker", "ps", "--format", "{{.Names}}"], timeout=3.0)
+            if p.returncode == 0:
+                docker_ok = True
+                running_names = set(p.stdout.decode().splitlines())
+                for svc in services:
+                    self.stack_status[svc] = svc in running_names
         except Exception:
+            docker_ok = False
+
+        if not docker_ok:
+            import requests
+            from telemetry import db as telemetry_db
+
             for svc in services:
                 self.stack_status[svc] = False
+            try:
+                gw = requests.get("http://127.0.0.1:8080/health", timeout=0.6, allow_redirects=False)
+                self.stack_status["wb-gateway"] = gw.status_code == 200
+            except Exception:
+                pass
+            try:
+                ap = requests.get("http://127.0.0.1:8001/health", timeout=0.6, allow_redirects=False)
+                if ap.status_code == 200:
+                    self.stack_status["wb-app"] = True
+                    self.stack_status["wb-app-db"] = ap.json().get("db") == "CONNECTED"
+                    self.stack_status["wb-mock"] = True
+            except Exception:
+                pass
+            try:
+                rows = telemetry_db._execute("SELECT count(*) AS cnt FROM waf_audit_events;", fetch=True)
+                if rows is not None:
+                    self.stack_status["wb-event-db"] = True
+                    self.stack_status["wb-telemetry"] = True
+            except Exception:
+                pass
+            try:
+                ui = requests.get("http://127.0.0.1:8501/_stcore/health", timeout=0.6, allow_redirects=False)
+                self.stack_status["wb-dashboard"] = ui.status_code == 200
+            except Exception:
+                pass
 
         # Query ModSecurity engine mode
         try:
@@ -282,9 +321,9 @@ def main() -> None:
     parser.add_argument(
         "--view",
         dest="initial_view",
-        choices=["1", "2", "3", "4"],
+        choices=["1", "2", "3", "4", "5"],
         default="1",
-        help="Initial view index to display (1=Matrix, 2=Inspector, 3=Canary, 4=Exclusions). Default: 1.",
+        help="Initial view index to display (1=Studio, 2=Matrix, 3=Canary, 4=Exclusions, 5=LocalQA). Default: 1.",
     )
     parser.add_argument(
         "--ascii",
@@ -305,6 +344,7 @@ def main() -> None:
         "2": "view2",
         "3": "view3",
         "4": "view4",
+        "5": "view5",
     }
     target_view = view_map.get(args.initial_view, "view1")
 
@@ -326,7 +366,10 @@ def main() -> None:
                 await pilot.press("4")
                 await pilot.pause()
                 assert app.query_one("#view-switcher", ContentSwitcher).current == "view4"
-                print("[OK] Keybindings 1, 2, 3, 4 verified cleanly.")
+                await pilot.press("5")
+                await pilot.pause()
+                assert app.query_one("#view-switcher", ContentSwitcher).current == "view5"
+                print("[OK] Keybindings 1, 2, 3, 4, 5 verified cleanly.")
                 await pilot.press("r")
                 await pilot.pause()
                 print("[OK] Keybinding 'r' (Refresh) executed cleanly.")

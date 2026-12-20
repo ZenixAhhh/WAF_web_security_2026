@@ -1,0 +1,12 @@
+{
+  "case_id": "QA-EDGE-MATH-EXPR-01",
+  "family": "SQL Injection",
+  "label": "edge",
+  "endpoint": "/search?q=algorithm+if+(a+<+b+%26%26+b+>+c)",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

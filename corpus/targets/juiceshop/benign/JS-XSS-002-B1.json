@@ -1,0 +1,13 @@
+{
+  "case_id": "JS-XSS-002-B1",
+  "family": "Reflected XSS",
+  "label": "benign",
+  "endpoint": "/api/Feedbacks/",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"comment\": \"Fast delivery and great packaging!\", \"rating\": 5}"
+}

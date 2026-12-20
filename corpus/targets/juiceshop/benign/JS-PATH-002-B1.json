@@ -1,0 +1,12 @@
+{
+  "case_id": "JS-PATH-002-B1",
+  "family": "Path Traversal",
+  "label": "benign",
+  "endpoint": "/rest/admin/application-version",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

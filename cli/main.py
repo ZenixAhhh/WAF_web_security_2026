@@ -21,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--batch", type=str, metavar="REVISION", help="Execute headless batch evaluation (e.g. C0 or C1)")
+    parser.add_argument("--target", type=str, default="lab_express", help="Local target profile ID (lab_express, juiceshop, wordpress, custom_local)")
     parser.add_argument("--export", type=str, metavar="FILE", help="Destination path for batch CSV export")
     parser.add_argument("--tui", action="store_true", help="Launch full-screen interactive Textual TUI console (Default)")
     parser.add_argument("--menu", action="store_true", help="Launch classic text-based operational menu")
@@ -44,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     corp_parser.add_argument("--family", type=str, default=None, help="Filter by attack family")
 
     bench_parser = subparsers.add_parser("run", help="Run automated benchmark suite")
+    bench_parser.add_argument("--target", type=str, default="lab_express", help="Local target profile ID")
+    bench_parser.add_argument("--profile", type=str, choices=["C0", "C1"], default="C0", help="WAF profile revision")
     bench_parser.add_argument("--reps", type=int, default=3, help="Repetitions per case")
     bench_parser.add_argument("--state", type=str, choices=STATES, default=None, help="Filter by state")
 
@@ -58,8 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     burst_parser.add_argument("--family", type=str, default=None, choices=["SQL Injection", "Reflected XSS", "Path Traversal", "SSRF"], help="Filter by attack family")
     burst_parser.add_argument("--state", type=str, choices=STATES, default="Blocking", help="Target evaluation state (default: Blocking)")
 
-    from cli.commands import site_report
+    from cli.commands import qa_local, site_report
     site_report.register(subparsers)
+    qa_local.register(subparsers)
     return parser
 
 
@@ -69,6 +73,15 @@ def main() -> None:
     if args.command == "site-report":
         from cli.commands.site_report import run
         return run(args)
+    if args.command == "targets":
+        from cli.commands.qa_local import run_targets_list
+        sys.exit(run_targets_list())
+    if args.command == "benign-replay":
+        from cli.commands.qa_local import run_benign_replay_cmd
+        sys.exit(run_benign_replay_cmd(args))
+    if args.command == "ablation":
+        from cli.commands.qa_local import run_ablation_cmd
+        sys.exit(run_ablation_cmd(args))
 
     if args.test_run:
         from textual.widgets import ContentSwitcher
@@ -88,6 +101,9 @@ def main() -> None:
                 await pilot.press("4")
                 await pilot.pause()
                 assert app.query_one("#view-switcher", ContentSwitcher).current == "view4"
+                await pilot.press("5")
+                await pilot.pause()
+                assert app.query_one("#view-switcher", ContentSwitcher).current == "view5"
                 await pilot.press("r")
                 await pilot.pause()
                 await pilot.press("q")
@@ -106,6 +122,7 @@ def main() -> None:
             reps=args.reps,
             cases_filter=cases_filter,
             states_filter=states_filter,
+            target=args.target,
         )
         sys.exit(code)
 
@@ -132,7 +149,13 @@ def main() -> None:
         run_corpus_explorer_and_validator(filter_family=args.family)
     elif args.command == "run":
         states_filter = [args.state] if args.state else None
-        code = run_headless_batch(revision="C0", export_path=args.export, reps=args.reps, states_filter=states_filter)
+        code = run_headless_batch(
+            revision=args.profile,
+            export_path=args.export,
+            reps=args.reps,
+            states_filter=states_filter,
+            target=args.target,
+        )
         sys.exit(code)
     elif args.command == "inspect":
         inspect_forensic_evidence_direct(args.uuid)

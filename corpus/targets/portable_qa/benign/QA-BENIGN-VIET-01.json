@@ -1,0 +1,12 @@
+{
+  "case_id": "QA-BENIGN-VIET-01",
+  "family": "Reflected XSS",
+  "label": "benign",
+  "endpoint": "/search?q=ki%E1%BB%83m+th%E1%BB%AD+t%C6%B0%E1%BB%9Dng+l%E1%BB%ADa+%E1%BB%A9ng+d%E1%BB%A5ng+web",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

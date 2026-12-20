@@ -39,6 +39,7 @@ def run_headless_batch(
     reps: int = 3,
     cases_filter: Optional[List[str]] = None,
     states_filter: Optional[List[str]] = None,
+    target: str = "lab_express",
 ) -> int:
     """Delegate to the single runner so evidence and exclusion rules cannot diverge."""
     if reps < 1 or revision.upper() not in {"C0", "C1"}:
@@ -50,7 +51,7 @@ def run_headless_batch(
         console.print("Refusing to overwrite existing results.")
         return 2
     command = [sys.executable, os.path.join(RUNNER_DIR, "test.py"),
-               "--profile", profile, "--reps", str(reps), "--output-prefix", prefix]
+               "--target", target, "--profile", profile, "--reps", str(reps), "--output-prefix", prefix]
     for case_id in cases_filter or []:
         command.extend(["--case", case_id])
     for state in states_filter or []:

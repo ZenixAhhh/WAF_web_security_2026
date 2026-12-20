@@ -1,0 +1,12 @@
+{
+  "case_id": "WP-PATH-001",
+  "family": "Path Traversal",
+  "label": "malicious",
+  "endpoint": "/wp-content/plugins/../../wp-config.php",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

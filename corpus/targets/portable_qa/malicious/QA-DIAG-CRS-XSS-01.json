@@ -1,0 +1,13 @@
+{
+  "case_id": "QA-DIAG-CRS-XSS-01",
+  "family": "Reflected XSS",
+  "label": "malicious",
+  "endpoint": "/search?q=%3Csvg%20onload%3D1%3E",
+  "probe": "<svg onload=1>",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

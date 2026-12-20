@@ -1,0 +1,12 @@
+{
+  "case_id": "JS-PATH-001",
+  "family": "Path Traversal",
+  "label": "malicious",
+  "endpoint": "/ftp/package.json.bak%2500.md",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

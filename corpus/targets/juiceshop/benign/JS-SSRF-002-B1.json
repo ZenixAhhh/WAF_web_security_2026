@@ -1,0 +1,12 @@
+{
+  "case_id": "JS-SSRF-002-B1",
+  "family": "SSRF",
+  "label": "benign",
+  "endpoint": "/rest/products/search?q=banana+smoothie",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

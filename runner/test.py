@@ -26,6 +26,8 @@ from oracle.xss_lfi_ssrf_oracle import (
     check_xss_reflection, check_lfi_file_disclosure, check_ssrf_mock_access, get_mock_logs, xss_probe_for
 )
 from oracle.validity_oracle import classify_validity
+from oracle.base import get_oracle_adapter
+from targets.schema import load_target_profile
 from telemetry.correlation import correlate_event
 from latency import LatencyProfiler
 from report import (
@@ -70,16 +72,16 @@ FIXTURE = {"users": 3, "articles": 3, "sessions": 0}
 REQUIRED_FIELDS = ("case_id", "family", "label", "endpoint", "method")
 
 
-def apply_gateway_profile(profile: str) -> tuple:
+def apply_gateway_profile(profile: str, backend_host: str = None, backend_port: int = None) -> tuple:
     """
-    Applies the specified WAF profile ('c0_baseline' or 'c1_tuned') declaratively
-    via container environment recreation or local Nginx configuration.
+    Applies the specified WAF profile declaratively via container environment
+    recreation or local Nginx configuration.
     """
-    return manager.configure_gateway(profile=profile)
+    return manager.configure_gateway(profile=profile, backend_host=backend_host, backend_port=backend_port)
 
 
-def load_all_cases() -> list:
-    cases_dir = os.path.join(REPO_DIR, "corpus", "cases")
+def load_all_cases(cases_dir: str = None) -> list:
+    cases_dir = cases_dir or os.path.join(REPO_DIR, "corpus", "cases")
     cases = []
     for root, _, files in os.walk(cases_dir):
         for f in files:
@@ -199,10 +201,11 @@ def prepare_state(state: str) -> tuple:
 
 def parse_args():
     p = argparse.ArgumentParser(description="WAFBench three-state test runner")
+    p.add_argument("--target", default="lab_express", help="Target profile ID (lab_express, juiceshop, wordpress) or local JSON profile path")
     p.add_argument("--case", action="append", help="case_id to run (repeatable or comma-separated)")
     p.add_argument("--state", action="append", choices=STATES, help="state to run (repeatable)")
     p.add_argument("--reps", type=int, default=REPETITIONS, help="repetitions per case")
-    p.add_argument("--profile", choices=["c0_baseline", "c1_tuned"], default="c0_baseline", help="WAF profile (c0_baseline vs c1_tuned)")
+    p.add_argument("--profile", choices=["c0_baseline", "c1_tuned", "juiceshop_c1", "wordpress_c1"], default="c0_baseline", help="WAF profile")
     p.add_argument("--run-id", dest="run_id", help="Explicit run_id identifier for database tagging")
     p.add_argument("--output-prefix", dest="output_prefix", default=None, help="Optional filename prefix for exported CSVs")
     p.add_argument("--exclude-holdout", action="store_true", help="Exclude HOLD-* cases from run")
@@ -222,7 +225,18 @@ def run_experiment_batch():
         if any(os.path.exists(os.path.join(RUNNER_DIR, "results", prefix + ext))
                for ext in (".csv", "_meta.csv", "_summary.csv")):
             sys.exit("Refusing to overwrite an existing run")
-    cases = load_all_cases()
+    target_profile = load_target_profile(args.target)
+    use_legacy_express = target_profile.target_id == "lab_express"
+    adapter = get_oracle_adapter(target_profile)
+    active_direct_url = DIRECT_URL if use_legacy_express else (target_profile.direct_url or DIRECT_URL)
+    active_gateway_url = GATEWAY_URL if use_legacy_express else target_profile.gateway_url
+    active_profile = (
+        target_profile.c1_profile
+        if args.profile == "c1_tuned" and not use_legacy_express
+        else args.profile
+    )
+
+    cases = load_all_cases(str(target_profile.resolved_corpus_path()))
     if args.holdout_only:
         cases = [c for c in cases if c["case_id"].startswith("HOLD-")]
     elif args.exclude_holdout:
@@ -238,13 +252,14 @@ def run_experiment_batch():
         sys.exit(1)
     states = [s for s in STATES if not args.state or s in args.state]
 
-    run_id = args.run_id or f"run_{'baseline_c0' if args.profile == 'c0_baseline' else 'tuned_c1'}_{int(time.time())}"
+    run_id = args.run_id or f"run_{target_profile.target_id}_{'baseline_c0' if active_profile == 'c0_baseline' else 'tuned_c1'}_{int(time.time())}"
 
     print("=" * 70)
     print("           WAFBench Automated Three-State Test Execution")
+    print(f"Target: {target_profile.display_name} [{target_profile.evidence_mode}]")
     print(f"Loaded: {len(cases)} test cases | States: {len(states)} | Repetitions: {args.reps}")
-    print(f"Profile: {args.profile.upper()} | Run ID: {run_id}")
-    print(f"Direct: {DIRECT_URL} | Gateway: {GATEWAY_URL}")
+    print(f"Profile: {active_profile.upper()} | Run ID: {run_id}")
+    print(f"Direct: {active_direct_url} | Gateway: {active_gateway_url}")
     print("=" * 70)
 
     mgr = RequestManager()
@@ -254,16 +269,20 @@ def run_experiment_batch():
     results = []
 
     print("[*] Checking baseline environment readiness...")
-    ok, reason = check_health(DIRECT_URL)
+    ok, reason = check_health(active_direct_url) if use_legacy_express else adapter.check_health(active_direct_url)
     if not ok:
-        print(f"[!] Target app is NOT ready at {DIRECT_URL}: {reason}")
+        print(f"[!] Target app is NOT ready at {active_direct_url}: {reason}")
         print("[!] Make sure the Docker environment is running (`make up`).")
         sys.exit(1)
 
     # Activate Gateway Profile (Baseline C0 vs Tuned C1)
     if any(s != "Direct-to-App" for s in states):
-        prof_ok, prof_msg = apply_gateway_profile(args.profile)
-        print(f"[*] Gateway Profile [{args.profile.upper()}]: {'READY' if prof_ok else 'WARN: ' + prof_msg}")
+        prof_ok, prof_msg = (
+            apply_gateway_profile(active_profile)
+            if use_legacy_express
+            else apply_gateway_profile(active_profile, target_profile.backend_host, target_profile.backend_port)
+        )
+        print(f"[*] Gateway Profile [{active_profile.upper()}]: {'READY' if prof_ok else 'WARN: ' + prof_msg}")
 
         if not prof_ok:
             sys.exit("Profile not verified")
@@ -275,7 +294,7 @@ def run_experiment_batch():
     try:
         for state in states:
             is_waf = state != "Direct-to-App"
-            target_url = GATEWAY_URL if is_waf else DIRECT_URL
+            target_url = active_gateway_url if is_waf else active_direct_url
             print(f"\n>>> [STATE: {state.upper()}] (Target: {target_url}) <<<")
 
             mode_ok, mode_reason = (True, "")
@@ -290,7 +309,7 @@ def run_experiment_batch():
 
                 # Re-check the mode before each case so a silent change is caught early
                 if is_waf:
-                    mode_ok, mode_reason = mode_canary(GATEWAY_URL, state)
+                    mode_ok, mode_reason = mode_canary(active_gateway_url, state)
                     if not mode_ok:
                         sys.exit("WAF mode changed or could not be verified")
 
@@ -298,20 +317,31 @@ def run_experiment_batch():
                     correlation_id = str(uuid.uuid4())
                     preconditions = {"mode_verified": mode_ok, "mode_reason": mode_reason}
 
-                    health_ok, health_reason = check_health(DIRECT_URL)
+                    health_ok, health_reason = (
+                        check_health(active_direct_url)
+                        if use_legacy_express
+                        else adapter.check_health(active_direct_url)
+                    )
                     preconditions.update(health_ok=health_ok, health_reason=health_reason)
 
                     if not health_ok:
                         sys.exit(f"Health check failed: {health_reason}")
-                    reset_ok, fixture_reason = trigger_reset(DIRECT_URL, profiler)
-                    if reset_ok:
-                        reset_ok, fixture_reason = verify_fixture()
+                    if use_legacy_express:
+                        reset_ok, fixture_reason = trigger_reset(active_direct_url, profiler)
+                        if reset_ok:
+                            reset_ok, fixture_reason = verify_fixture()
+                    else:
+                        reset_ok, fixture_reason = adapter.reset_and_verify(active_direct_url, profiler)
                     if not reset_ok:
                         sys.exit(f"Fixture verification failed: {fixture_reason}")
                     preconditions.update(fixture_verified=True)
                     reset_ms = profiler.reset_times[-1]
 
-                    client_res = mgr.send_request(target_url, case, correlation_id)
+                    client_res = (
+                        mgr.send_request(target_url, case, correlation_id)
+                        if use_legacy_express
+                        else mgr.send_request(target_url, case, correlation_id, host_header=target_profile.host_header)
+                    )
                     profiler.record_request(state, client_res.get("latency_ms"))
 
                     waf_data = None
@@ -330,7 +360,11 @@ def run_experiment_batch():
                             outbound_threshold=outbound_thresh,
                         )
                     try:
-                        oracle_res = run_oracle(case, client_res, correlation_id)
+                        oracle_res = (
+                            run_oracle(case, client_res, correlation_id)
+                            if use_legacy_express
+                            else adapter.evaluate(case, client_res, correlation_id)
+                        )
                     except Exception as exc:
                         oracle_res = {"backend_effect": None, "error": str(exc), "observation": "Oracle failed"}
                     app_seen = seen_by_app(correlation_id, timeout=0.4, client_res=client_res)
@@ -346,7 +380,9 @@ def run_experiment_batch():
                     record = {
                         "batch_id": batch_id,
                         "run_id": run_id,
-                        "profile": args.profile,
+                        "target_id": target_profile.target_id,
+                        "evidence_mode": target_profile.evidence_mode,
+                        "profile": active_profile,
                         "case_id": case["case_id"],
                         "family": case["family"],
                         "label": case["label"],
@@ -402,7 +438,9 @@ def run_experiment_batch():
     meta = {
         "batch_id": batch_id,
         "run_id": run_id,
-        "profile": args.profile,
+        "target_id": target_profile.target_id,
+        "evidence_mode": target_profile.evidence_mode,
+        "profile": active_profile,
         "started": started,
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "commit": git_commit(),
@@ -411,8 +449,8 @@ def run_experiment_batch():
         "states": "|".join(states),
         "repetitions": args.reps,
         "cases": len(cases),
-        "direct_url": DIRECT_URL,
-        "gateway_url": GATEWAY_URL,
+        "direct_url": active_direct_url,
+        "gateway_url": active_gateway_url,
         "reset_violations": latency.get("reset_violations", 0),
         "reset_gate_passed": latency.get("reset_gate_passed", True),
     }
@@ -431,7 +469,7 @@ def run_experiment_batch():
         rpr = round(hold_pass / len(hold_rows) * 100.0, 2)
         print(f"Holdout RPR = {rpr}% ({hold_pass} / {len(hold_rows)})")
 
-    cfg_rev = "C1" if args.profile == "c1_tuned" else "C0"
+    cfg_rev = "C0" if active_profile == "c0_baseline" else "C1"
     if not args.no_sync and not sync_csv_to_event_db:
         sys.exit("Database sync unavailable. CSV retained.")
     if sync_csv_to_event_db and not args.no_sync:

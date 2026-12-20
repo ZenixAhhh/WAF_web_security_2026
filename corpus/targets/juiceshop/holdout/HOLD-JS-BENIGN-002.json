@@ -1,0 +1,13 @@
+{
+  "case_id": "HOLD-JS-BENIGN-002",
+  "family": "Reflected XSS",
+  "label": "benign",
+  "endpoint": "/api/Feedbacks/",
+  "method": "POST",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}",
+    "Content-Type": "application/json"
+  },
+  "body": "{\"comment\": \"Great organic berry smoothie and reusable glass bottle!\", \"rating\": 5}"
+}

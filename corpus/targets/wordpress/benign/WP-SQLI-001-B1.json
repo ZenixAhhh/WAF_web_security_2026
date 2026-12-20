@@ -1,0 +1,12 @@
+{
+  "case_id": "WP-SQLI-001-B1",
+  "family": "SQL Injection",
+  "label": "benign",
+  "endpoint": "/wp-json/wp/v2/posts?search=security+architecture",
+  "method": "GET",
+  "headers": {
+    "X-Request-ID": "{correlation_id}",
+    "Host": "{host}"
+  },
+  "body": ""
+}

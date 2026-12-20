@@ -37,9 +37,75 @@ Screen {
     border-top: solid #313244;
 }
 
-OverviewMatrixView, EvidenceInspectorView, CanaryResetView, RuleExclusionView, PostingStudioView {
+OverviewMatrixView, EvidenceInspectorView, CanaryResetView, RuleExclusionView, PostingStudioView, LocalQAAblationView {
     height: 1fr;
     padding: 0;
+}
+
+#target-select {
+    width: 1fr;
+    height: 3;
+    border: none;
+    padding: 0;
+    margin: 0 1;
+}
+
+#target-select > SelectCurrent {
+    border: round #45475a;
+    height: 3;
+    background: #11111b;
+    color: #89b4fa;
+}
+
+#qa-main-split {
+    layout: horizontal;
+    height: 1fr;
+    background: #1e1e2e;
+}
+
+#qa-sidebar {
+    width: 38;
+    background: #181825;
+    border-right: solid #313244;
+    padding: 1;
+    layout: vertical;
+}
+
+#qa-sidebar-title {
+    color: #89b4fa;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#qa-target-select {
+    width: 1fr;
+    height: 3;
+    border: none;
+    padding: 0;
+    margin-bottom: 1;
+}
+
+#qa-target-select > SelectCurrent {
+    border: round #45475a;
+    height: 3;
+    background: #11111b;
+    color: #f9e2af;
+}
+
+#qa-actions {
+    height: auto;
+    margin-top: 1;
+}
+
+#qa-actions Button {
+    width: 1fr;
+    margin-bottom: 1;
+}
+
+#qa-workspace {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 1;
 }
 
 

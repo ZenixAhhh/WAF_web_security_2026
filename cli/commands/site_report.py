@@ -168,8 +168,10 @@ def analyze(args):
         return round(durations[low]+(durations[math.ceil(k)]-durations[low])*(k-low), 4)
     source = "browser HAR (resource timings, may include cache)" if args.har else (
         "client measurements" if getattr(args, "client_timing", False) else "edge access log")
-    return dict(schema=1, source=source, environment=args.environment, host=host, start=min(times), end=max(times),
-                input_sha256=manifest, counts=dict(counts), p50_ms=percentile(.50), p95_ms=percentile(.95),
+    return dict(schema=1, evidence_level="M4_MONITORING", source=source, environment=args.environment,
+                host=host, start=min(times), end=max(times),
+                input_sha256=manifest, counts=dict(counts),
+                p50_ms=percentile(.50), p95_ms=percentile(.95), p99_ms=percentile(.99),
                 DR=None, BR=None, FPR=None, RPR=None, observations=rows)
 
 
@@ -187,7 +189,7 @@ def run(args):
              "", "| Observation | Count |", "|---|---:|"]
     for key in sorted(c):
         lines.append(f"| {key} | {c[key]} |")
-    for metric in ("p50_ms", "p95_ms"):
+    for metric in ("p50_ms", "p95_ms", "p99_ms"):
         lines.append(f'| {metric} | {result[metric] if result[metric] is not None else "N/A"} |')
     for source, key in (("waf", "matched_audits"), ("app", "app_receipts")):
         coverage = f'{c[key]}/{c["http_responses"]}' if source in result["input_sha256"] else "N/A"
