@@ -24,15 +24,16 @@ Thumbs.db
 *:Zone.Identifier
 
 # Test artifacts & Temporary files
-runner/results/
 .ruff_cache/
 *.egg-info/
-telemetry/temp/
 .pytest_cache/
+.venv/
+venv/
 
 # Private local project tracking, Markdown docs & screenshots (Local only - do not commit)
 *.md
 !README.md
+!docs/*.md
 *.png
 screenshots/
 PROJECT_TRACKING.md

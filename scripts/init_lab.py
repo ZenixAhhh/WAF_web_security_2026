@@ -13,7 +13,7 @@ if not path.exists():
     with path.open("x") as f:
         for line in lines:
             key = line.partition("=")[0]
-            if key in {"APP_DB_PASSWORD", "EVENT_DB_PASSWORD", "RESET_AUTH_TOKEN"}:
+            if key in {"APP_DB_PASSWORD", "RESET_AUTH_TOKEN"}:
                 line = key + "=" + secrets.token_hex(32)
             print(line, file=f)
 else:

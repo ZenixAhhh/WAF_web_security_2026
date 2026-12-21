@@ -9,8 +9,6 @@ COPY modsec/crs.conf.template /etc/modsecurity.d/templates/crs.conf.template
 COPY modsec/rules/custom.conf /etc/modsecurity.d/rules/custom.conf
 COPY modsec/rules/exclusions_c0.conf /etc/modsecurity.d/rules/exclusions_c0.conf
 COPY modsec/rules/exclusions_c1.conf /etc/modsecurity.d/rules/exclusions_c1.conf
-COPY modsec/rules/exclusions_juiceshop_c1.conf /etc/modsecurity.d/rules/exclusions_juiceshop_c1.conf
-COPY modsec/rules/exclusions_wordpress_c1.conf /etc/modsecurity.d/rules/exclusions_wordpress_c1.conf
 COPY entrypoint-wafbench.sh /docker-entrypoint.d/95-wafbench-config.sh
 
 # Include rendered ModSecurity configs and custom rules in modsecurity-override template

@@ -1,47 +1,50 @@
 # ==============================================================================
-# WAFBench Automation Makefile
+# Lightweight ModSecurity WAF Lab Makefile
 # ==============================================================================
 
 SHELL := /bin/bash
 COMPOSE := docker compose
 PYTHON := python3
 
-.PHONY: help up down restart status reset mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs test clean up-juiceshop up-wordpress switch-express switch-juiceshop switch-wordpress gotestwaf-local
+.PHONY: help up down restart status reset mode-detection mode-blocking profile-c0 profile-c1 reload-waf logs audit-log demo present test clean
 
 help:
 	@echo "======================================================================"
-	@echo "WAFBench CLI - Infrastructure & Experimentation Control"
+	@echo "Lightweight ModSecurity WAF Lab - Infrastructure & Demo Control"
 	@echo "======================================================================"
-	@echo "  make up             - Launch all 7 services in docker-compose (background)"
-	@echo "  make down           - Stop all services while preserving data volumes"
-	@echo "  make restart        - Restart all running services"
-	@echo "  make status         - Inspect container status and healthcheck results"
-	@echo "  make reset          - Trigger fixture reset: POST 127.0.0.1:8001/health/reset"
-	@echo "  make mode-detection - Recreate waf-gateway with WAF_RULE_ENGINE=DetectionOnly"
-	@echo "  make mode-blocking  - Recreate waf-gateway with WAF_RULE_ENGINE=On"
-	@echo "  make profile-c0     - Recreate waf-gateway with WAF_PROFILE=c0_baseline"
-	@echo "  make profile-c1     - Recreate waf-gateway with WAF_PROFILE=c1_tuned"
-	@echo "  make reload-waf     - Recreate waf-gateway cleanly from .env configuration"
+	@echo "  make up             - Launch the 4 core containers in background"
+	@echo "  make down           - Stop all containers while preserving volumes"
+	@echo "  make restart        - Restart all running containers"
+	@echo "  make status         - Show container status and health checks"
+	@echo "  make reset          - Reset demo DB fixture (POST 127.0.0.1:8001/health/reset)"
+	@echo "  make mode-detection - Switch waf-gateway to WAF_RULE_ENGINE=DetectionOnly"
+	@echo "  make mode-blocking  - Switch waf-gateway to WAF_RULE_ENGINE=On"
+	@echo "  make profile-c0     - Switch waf-gateway to WAF_PROFILE=c0_baseline"
+	@echo "  make profile-c1     - Switch waf-gateway to WAF_PROFILE=c1_tuned"
+	@echo "  make reload-waf     - Recreate waf-gateway from .env configuration"
 	@echo "  make logs           - Stream live logs from all containers"
-	@echo "  make test           - Execute automated 3-state test harness"
-	@echo "  make clean          - Remove all containers, volumes, and data volumes"
+	@echo "  make audit-log      - Show last 20 parsed ModSecurity JSON audit events"
+	@echo "  make demo           - Run smoke corpus against waf-gateway with audit correlation"
+	@echo "  make present        - Run interactive 4-act live presentation demo"
+	@echo "  make test           - Run lightweight unit and corpus validation tests"
+	@echo "  make clean          - Stop and remove all containers, networks, and volumes"
 	@echo "======================================================================"
 
 up:
-	@echo "[+] Starting WAFBench laboratory (7 microservices)..."
+	@echo "[+] Starting ModSecurity WAF lab (4 containers)..."
 	$(PYTHON) scripts/init_lab.py
 	$(COMPOSE) up -d --build --wait --wait-timeout 120
 
 down:
-	@echo "[-] Stopping WAFBench laboratory..."
+	@echo "[-] Stopping ModSecurity WAF lab..."
 	$(COMPOSE) down
 
 restart:
-	@echo "[*] Restarting services..."
+	@echo "[*] Restarting containers..."
 	$(COMPOSE) restart
 
 status:
-	@echo "[*] Service status and health checks:"
+	@echo "[*] Container status and health checks:"
 	$(COMPOSE) ps
 
 reset:
@@ -56,62 +59,45 @@ mode-detection:
 	@echo "[*] Activating WAF mode: DetectionOnly"
 	$(call set_env_key,WAF_RULE_ENGINE,DetectionOnly)
 	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-	@echo "[OK] DetectionOnly mode successfully activated."
+	@echo "[OK] DetectionOnly mode activated."
 
 mode-blocking:
 	@echo "[*] Activating WAF mode: Blocking (On)"
 	$(call set_env_key,WAF_RULE_ENGINE,On)
 	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-	@echo "[OK] Blocking mode successfully activated."
+	@echo "[OK] Blocking mode activated."
 
 profile-c0:
 	@echo "[*] Activating WAF profile: c0_baseline"
 	$(call set_env_key,WAF_PROFILE,c0_baseline)
 	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-	@echo "[OK] C0 Baseline profile successfully activated."
+	@echo "[OK] C0 Baseline profile activated."
 
 profile-c1:
 	@echo "[*] Activating WAF profile: c1_tuned"
 	$(call set_env_key,WAF_PROFILE,c1_tuned)
 	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-	@echo "[OK] C1 Tuned profile successfully activated."
+	@echo "[OK] C1 Tuned profile activated."
 
 reload-waf:
-	@echo "[*] Recreating waf-gateway from declarative environment configuration..."
+	@echo "[*] Recreating waf-gateway from .env configuration..."
 	$(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
 
 logs:
 	$(COMPOSE) logs -f
 
+audit-log:
+	$(COMPOSE) exec -T waf-gateway tail -n 20 /var/log/modsec/audit.log | $(PYTHON) scripts/audit_parser.py --stdin
+
+demo:
+	$(PYTHON) scripts/demo_waf.py --mode waf --docker-audit
+
+present:
+	$(PYTHON) scripts/present_demo.py
+
 test:
-	@echo "[*] Executing test runner..."
-	$(PYTHON) runner/test.py
+	pytest -v
 
 clean:
 	@echo "[!] Purging all containers, volumes, and networks..."
 	$(COMPOSE) down -v --remove-orphans
-
-up-juiceshop:
-	@echo "[+] Starting OWASP Juice Shop local QA target (:8002 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile juiceshop up -d --wait --wait-timeout 120 juiceshop
-
-up-wordpress:
-	@echo "[+] Starting WordPress CMS local QA target (:8003 loopback)..."
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile wordpress up -d --wait --wait-timeout 120 wp-db wordpress
-
-switch-express:
-	@echo "[*] Pointing wb-gateway upstream to Reference Express (vulnerable-app:3000)..."
-	BACKEND_HOST=vulnerable-app BACKEND_PORT=3000 $(COMPOSE) up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-
-switch-juiceshop:
-	@echo "[*] Pointing wb-gateway upstream to OWASP Juice Shop (juiceshop:3000)..."
-	BACKEND_HOST=juiceshop BACKEND_PORT=3000 $(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-
-switch-wordpress:
-	@echo "[*] Pointing wb-gateway upstream to WordPress CMS (wordpress:80)..."
-	BACKEND_HOST=wordpress BACKEND_PORT=80 $(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
-
-gotestwaf-local:
-	@echo "[*] Running local GoTestWAF v0.5.8 comparison against internal waf-gateway..."
-	mkdir -p runner/results/gotestwaf
-	$(COMPOSE) -f docker-compose.yml -f docker-compose.targets.yml --profile gotestwaf run --rm gotestwaf

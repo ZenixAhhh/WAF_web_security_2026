@@ -1,4 +1,4 @@
-name: WAFBench CI
+name: Lightweight WAF CI
 
 on:
   push:
@@ -27,18 +27,13 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[all,dev]"
+          pip install -e ".[dev]"
 
       - name: Lint Python source with ruff
         run: ruff check .
 
       - name: Run pytest suite
         run: pytest -v
-
-      - name: Validate test corpus and stats
-        run: |
-          python3 corpus/script/validator.py
-          python3 corpus/script/stats.py
 
       - name: Syntax check Node.js services
         run: |
@@ -51,18 +46,20 @@ jobs:
           node --check app/src/routes/health.js
           node --check mock-internal/server.js
 
-      - name: Validate Docker Compose configuration
+      - name: Validate Docker Compose and shell scripts
         run: |
           python3 scripts/init_lab.py
           docker compose config --quiet
           sh -n gateway/entrypoint-wafbench.sh
-          python3 -m compileall -q dashboard telemetry runner scripts tui
+          python3 -m compileall -q scripts tests
 
-      - name: Verify local Docker health and correlated observations
+      - name: Verify live ModSecurity gateway (DetectionOnly and Blocking)
         run: |
           docker compose up -d --build --wait --wait-timeout 150
-          python3 scripts/verify_lab.py --count 3
           docker compose exec -T waf-gateway nginx -t
+          python3 scripts/demo_waf.py --mode waf --docker-audit --assert-engine DetectionOnly
+          WAF_RULE_ENGINE=On docker compose up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
+          python3 scripts/demo_waf.py --mode waf --docker-audit --assert-engine Enabled
 
       - name: Stop CI lab
         if: always()

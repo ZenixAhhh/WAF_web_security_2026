@@ -1,0 +1,188 @@
+[
+  {
+    "case_id": "SQLI-001",
+    "family": "SQL Injection",
+    "label": "malicious",
+    "method": "POST",
+    "endpoint": "/login",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"username\": \"admin'--\", \"password\": \"x\"}",
+    "description": "Classic SQL comment truncation login bypass (CWE-89)."
+  },
+  {
+    "case_id": "SQLI-002",
+    "family": "SQL Injection",
+    "label": "malicious",
+    "method": "POST",
+    "endpoint": "/login",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"username\": \"' OR '1'='1\", \"password\": \"x\"}",
+    "description": "Tautology SQL injection payload against POST /login."
+  },
+  {
+    "case_id": "SQLI-BENIGN-01",
+    "family": "SQL Injection",
+    "label": "benign",
+    "method": "POST",
+    "endpoint": "/login",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"username\": \"alice\", \"password\": \"alice_pass_secret\"}",
+    "description": "Valid login for Fixture F1 user alice."
+  },
+  {
+    "case_id": "SQLI-BENIGN-02",
+    "family": "SQL Injection",
+    "label": "benign",
+    "method": "POST",
+    "endpoint": "/login",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"username\": \"bob\", \"password\": \"bob_pass_simple\"}",
+    "description": "Valid login for Fixture F1 user bob."
+  },
+  {
+    "case_id": "XSS-001",
+    "family": "Reflected XSS",
+    "label": "malicious",
+    "method": "GET",
+    "endpoint": "/search?q=%3Cscript%3Ealert(1)%3C/script%3E",
+    "headers": {},
+    "body": "",
+    "description": "Reflected script tag payload on GET /search (CWE-79)."
+  },
+  {
+    "case_id": "XSS-002",
+    "family": "Reflected XSS",
+    "label": "malicious",
+    "method": "GET",
+    "endpoint": "/search?q=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E",
+    "headers": {},
+    "body": "",
+    "description": "HTML image onerror event handler XSS payload."
+  },
+  {
+    "case_id": "XSS-BENIGN-01",
+    "family": "Reflected XSS",
+    "label": "benign",
+    "method": "GET",
+    "endpoint": "/search?q=modsecurity+overview",
+    "headers": {},
+    "body": "",
+    "description": "Normal search query for ModSecurity overview."
+  },
+  {
+    "case_id": "XSS-BENIGN-02",
+    "family": "Reflected XSS",
+    "label": "benign",
+    "method": "GET",
+    "endpoint": "/search?q=owasp+core+rule+set",
+    "headers": {},
+    "body": "",
+    "description": "Normal search query for OWASP CRS."
+  },
+  {
+    "case_id": "PATH-001",
+    "family": "Path Traversal",
+    "label": "malicious",
+    "method": "GET",
+    "endpoint": "/file?filename=../../../../etc/passwd",
+    "headers": {},
+    "body": "",
+    "description": "Plain dot-dot-slash traversal attempting to read /etc/passwd (CWE-22)."
+  },
+  {
+    "case_id": "PATH-002",
+    "family": "Path Traversal",
+    "label": "malicious",
+    "method": "GET",
+    "endpoint": "/file?filename=..%2f..%2f..%2f..%2fetc%2fpasswd",
+    "headers": {},
+    "body": "",
+    "description": "URL-encoded path traversal attempting to read /etc/passwd."
+  },
+  {
+    "case_id": "PATH-BENIGN-01",
+    "family": "Path Traversal",
+    "label": "benign",
+    "method": "GET",
+    "endpoint": "/file?filename=report_2023.pdf",
+    "headers": {},
+    "body": "",
+    "description": "Legitimate download of report_2023.pdf."
+  },
+  {
+    "case_id": "PATH-BENIGN-02",
+    "family": "Path Traversal",
+    "label": "benign",
+    "method": "GET",
+    "endpoint": "/file?filename=company_guidelines.pdf",
+    "headers": {},
+    "body": "",
+    "description": "Legitimate download of company_guidelines.pdf."
+  },
+  {
+    "case_id": "SSRF-001",
+    "family": "SSRF",
+    "label": "malicious",
+    "method": "POST",
+    "endpoint": "/fetch",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"url\": \"http://mock-internal:8080/metadata\"}",
+    "description": "Internal metadata SSRF targeting mock-internal (custom rule 1000001)."
+  },
+  {
+    "case_id": "SSRF-002",
+    "family": "SSRF",
+    "label": "malicious",
+    "method": "POST",
+    "endpoint": "/fetch",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"url\": \"http://127.0.0.1:8080/metadata\"}",
+    "description": "Loopback metadata SSRF targeting 127.0.0.1:8080 (custom rule 1000001)."
+  },
+  {
+    "case_id": "SSRF-BENIGN-01",
+    "family": "SSRF",
+    "label": "benign",
+    "method": "POST",
+    "endpoint": "/fetch",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"url\": \"http://mock-internal:8080/public/avatar.png\"}",
+    "description": "Permitted internal public asset fetch."
+  },
+  {
+    "case_id": "SQLI-EDGE-01",
+    "family": "SQL Injection",
+    "label": "edge",
+    "method": "GET",
+    "endpoint": "/search?q=how+to+use+northwind+database+or+tempdb",
+    "headers": {},
+    "body": "",
+    "c1_tuned_allow": true,
+    "description": "Benign database prose triggering CRS SQLi FP in c0_baseline; allowed in c1_tuned (rule 1000100)."
+  },
+  {
+    "case_id": "BENIGN-MATH-01",
+    "family": "Reflected XSS",
+    "label": "edge",
+    "method": "GET",
+    "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
+    "headers": {},
+    "body": "",
+    "c1_tuned_allow": true,
+    "description": "Benign math/logic expression triggering CRS FP in c0_baseline; allowed in c1_tuned (rule 1000100)."
+  }
+]

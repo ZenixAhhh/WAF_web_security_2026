@@ -3,48 +3,24 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "wafbench"
-version = "1.1.0"
-description = "Evidence-first, reproducible 3-tier and 3-state WAF evaluation laboratory (Nginx + ModSecurity v3 + OWASP CRS v4.31.0)"
+name = "waf-modsecurity-lab"
+version = "1.0.0"
+description = "Lightweight Web Application Firewall (WAF) overview and ModSecurity v3 + OWASP CRS v4 installation lab"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.32.3,<3.0",
-    "psycopg2-binary>=2.9.9,<3.0",
 ]
 
 [project.optional-dependencies]
-cli = [
-    "rich>=13.9.4,<14.0",
-    "textual>=0.85.2,<1.0",
-    "pandas>=2.2.0,<3.0",
-]
-runner = [
-    "pandas>=2.2.0,<3.0",
-]
-telemetry = [
-    "pydantic>=2.7.0,<3.0",
-    "watchdog>=4.0.0,<5.0",
-]
-dashboard = [
-    "streamlit>=1.33.0,<2.0",
-    "pandas>=2.2.0,<3.0",
-    "plotly>=5.20.0,<6.0",
-]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.4.0",
 ]
-all = [
-    "wafbench[cli,runner,telemetry,dashboard]",
-]
-
-[project.scripts]
-wafbench = "cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["cli*", "runner*", "telemetry*", "tui*", "dashboard*"]
+include = ["scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

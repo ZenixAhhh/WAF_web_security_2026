@@ -1,6 +1,6 @@
 services:
   # ============================================================================
-  # 1. WAF GATEWAY (Nginx + ModSecurity v3 + OWASP CRS v4.0.0) [Owner: Duong]
+  # 1. WAF GATEWAY (Nginx + ModSecurity v3 + OWASP CRS v4)
   # ============================================================================
   waf-gateway:
     container_name: wb-gateway
@@ -22,7 +22,6 @@ services:
       - waf_audit_logs:/var/log/modsec
     networks:
       - frontend-net
-      - logging-net
     depends_on:
       vulnerable-app:
         condition: service_healthy
@@ -35,14 +34,14 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 2. VULNERABLE TARGET APPLICATION (Node.js 20 / Express) [Owner: Dat]
+  # 2. VULNERABLE TARGET APPLICATION (Node.js 20 / Express)
   # ============================================================================
   vulnerable-app:
     container_name: wb-app
     build:
       context: ./app
       dockerfile: Dockerfile
-    # Port 8001 bound EXCLUSIVELY to Loopback 127.0.0.1 for Test Runner Direct Baseline
+    # Port 8001 bound EXCLUSIVELY to Loopback 127.0.0.1 for Direct Baseline comparison
     ports:
       - "127.0.0.1:${DIRECT_APP_PORT:-8001}:3000"
     read_only: true
@@ -80,7 +79,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 3. TARGET DATABASE (PostgreSQL 16) [Owner: Dat]
+  # 3. TARGET DATABASE (PostgreSQL 16)
   # ============================================================================
   app-db:
     container_name: wb-app-db
@@ -104,7 +103,7 @@ services:
     restart: unless-stopped
 
   # ============================================================================
-  # 4. MOCK INTERNAL SERVICE (Private HTTP Target for SSRF) [Owner: Dat]
+  # 4. MOCK INTERNAL SERVICE (Private HTTP Target for SSRF)
   # ============================================================================
   mock-internal:
     container_name: wb-mock
@@ -126,104 +125,6 @@ services:
       start_period: 3s
     restart: unless-stopped
 
-  # ============================================================================
-  # 5. TELEMETRY WORKER (Log Parser & Correlation Engine) [Owner: Phan]
-  # ============================================================================
-  telemetry-worker:
-    container_name: wb-telemetry
-    build:
-      context: .
-      dockerfile: telemetry/Dockerfile
-    volumes:
-      - waf_audit_logs:/var/log/modsec:ro
-      - app_access_logs:/var/log/app:ro
-    environment:
-      - LOG_FILE_PATH=/var/log/modsec/audit.log
-      - APP_LOG_FILE_PATH=/var/log/app/access.log
-      - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
-      - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
-      - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
-      - CORRELATION_TIMEOUT_S=${CORRELATION_TIMEOUT_S:-5}
-      - CRS_VERSION=v4.31.0
-      - EVENT_DB_HOST=event-db
-      - EVENT_DB_PORT=5432
-      - EVENT_DB_NAME=${EVENT_DB_NAME:-wafbench_events}
-      - EVENT_DB_USER=${EVENT_DB_USER:-telemetry_user}
-      - EVENT_DB_PASSWORD=${EVENT_DB_PASSWORD:-telemetry_secret_pass}
-    networks:
-      - logging-net
-    depends_on:
-      event-db:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.stat('/tmp/wafbench-alive').st_mtime > 15)"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 15s
-    restart: unless-stopped
-
-  # ============================================================================
-  # 6. TELEMETRY EVENT DATABASE (PostgreSQL 16) [Owner: Phan]
-  # ============================================================================
-  event-db:
-    container_name: wb-event-db
-    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-    ports:
-      - "127.0.0.1:${EVENT_DB_PORT:-5432}:5432"
-    environment:
-      - POSTGRES_DB=${EVENT_DB_NAME:-wafbench_events}
-      - POSTGRES_USER=${EVENT_DB_USER:-telemetry_user}
-      - POSTGRES_PASSWORD=${EVENT_DB_PASSWORD:-telemetry_secret_pass}
-    volumes:
-      - event_db_data:/var/lib/postgresql/data
-      - ./telemetry/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
-    networks:
-      - logging-net
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${EVENT_DB_USER:-telemetry_user} -d ${EVENT_DB_NAME:-wafbench_events}"]
-      interval: 3s
-      timeout: 2s
-      retries: 12
-      start_period: 5s
-    restart: unless-stopped
-
-  # ============================================================================
-  # 7. DASHBOARD (Streamlit Analytics UI :8501) [Owner: Phan]
-  # ============================================================================
-  dashboard:
-    container_name: wb-dashboard
-    build:
-      context: .
-      dockerfile: dashboard/Dockerfile
-    ports:
-      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
-    volumes:
-      - ./corpus:/app/corpus:ro
-    environment:
-      - WAF_GATEWAY_URL=http://waf-gateway:80
-      - WAFBENCH_CORPUS_DIR=/app/corpus/cases
-      - CRS_PARANOIA_LEVEL=${CRS_PARANOIA_LEVEL:-1}
-      - CRS_INBOUND_ANOMALY_THRESHOLD=${CRS_INBOUND_ANOMALY_THRESHOLD:-5}
-      - CRS_OUTBOUND_ANOMALY_THRESHOLD=${CRS_OUTBOUND_ANOMALY_THRESHOLD:-4}
-      - CRS_VERSION=v4.31.0
-      - EVENT_DB_HOST=event-db
-      - EVENT_DB_PORT=5432
-      - EVENT_DB_NAME=${EVENT_DB_NAME:-wafbench_events}
-      - EVENT_DB_USER=${EVENT_DB_USER:-telemetry_user}
-      - EVENT_DB_PASSWORD=${EVENT_DB_PASSWORD:-telemetry_secret_pass}
-    networks:
-      - logging-net
-    depends_on:
-      event-db:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
-      interval: 5s
-      timeout: 4s
-      retries: 10
-    restart: unless-stopped
-
 # ==============================================================================
 # NETWORKS & VOLUMES
 # ==============================================================================
@@ -237,13 +138,8 @@ networks:
   backend-net:
     driver: bridge
     internal: true
-  # Isolated logging network for Telemetry Worker, Event-DB, and Dashboard
-  logging-net:
-    driver: bridge
-    internal: false
 
 volumes:
   waf_audit_logs:
   app_access_logs:
   app_db_data:
-  event_db_data:
