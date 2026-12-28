@@ -1,0 +1,11 @@
+FROM owasp/modsecurity-crs:nginx-alpine@sha256:ca3f39c5032186456ee9ada762977e43ab6351b2409119234da24d0bb8f5cdfe
+USER root
+COPY live/nginx.conf /etc/nginx/templates/conf.d/default.conf.template
+COPY modsec/main.conf.template modsec/crs.conf.template /opt/live/
+COPY live/catalog.awk live/render.awk /opt/live/
+COPY live/start.sh /docker-entrypoint.d/95-live.sh
+COPY rotate-audit.sh /usr/local/bin/rotate-audit
+RUN mkdir -p /policy /var/log/modsec && chown nginx:nginx /policy /var/log/modsec && \
+    chmod 755 /docker-entrypoint.d/95-live.sh /usr/local/bin/rotate-audit && \
+    echo 'Include /tmp/live/main.conf' >> /etc/nginx/templates/modsecurity.d/modsecurity-override.conf.template
+USER nginx

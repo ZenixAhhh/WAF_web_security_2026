@@ -179,7 +179,7 @@
     "family": "Reflected XSS",
     "label": "edge",
     "method": "GET",
-    "endpoint": "/search?q=algorithm+if+(a+<+b+&&+b+>+c)",
+    "endpoint": "/search?q=algorithm+if+%28a+%3C+b+%26%26+b+%3E+c%29",
     "headers": {},
     "body": "",
     "c1_tuned_allow": true,

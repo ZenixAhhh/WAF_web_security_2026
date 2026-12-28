@@ -36,3 +36,11 @@ case "${WAF_PROFILE}" in
 esac
 
 chmod 0644 "${RUNTIME_DIR}/main.conf" "${RUNTIME_DIR}/crs.conf" "${RUNTIME_DIR}/active_exclusions.conf"
+
+# Also check at startup. Do not fork a new process per HTTP request.
+rotate-audit
+(
+    while sleep 60; do
+        rotate-audit || echo "Audit rotation failed" >&2
+    done
+) </dev/null &

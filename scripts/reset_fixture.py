@@ -16,15 +16,20 @@ def main() -> None:
     if not token:
         sys.exit("RESET_AUTH_TOKEN is missing. Run `python3 scripts/init_lab.py` first.")
     port = int(os.getenv("DIRECT_APP_PORT", "8001"))
+    print(f"Resetting lab data at http://127.0.0.1:{port}/health/reset", flush=True)
     session = requests.Session()
     session.trust_env = False
-    response = session.post(
-        f"http://127.0.0.1:{port}/health/reset",
-        headers={"X-Reset-Token": token, "X-Request-ID": str(uuid.uuid4())},
-        timeout=5,
-        allow_redirects=False,
-    )
-    if response.status_code != 200 or response.json().get("success") is not True:
+    try:
+        response = session.post(
+            f"http://127.0.0.1:{port}/health/reset",
+            headers={"X-Reset-Token": token, "X-Request-ID": str(uuid.uuid4())},
+            timeout=5,
+            allow_redirects=False,
+        )
+        ok = response.status_code == 200 and response.json().get("success") is True
+    except (requests.RequestException, ValueError) as exc:
+        sys.exit(f"Fixture reset failed ({type(exc).__name__})")
+    if not ok:
         sys.exit("Local fixture reset failed")
     print("Local fixture reset acknowledged")
 

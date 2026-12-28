@@ -37,6 +37,8 @@ jobs:
 
       - name: Syntax check Node.js services
         run: |
+          node --check live/console.js
+          node --check live/notebook.js
           node --check app/src/server.js
           node --check app/src/db.js
           node --check app/src/routes/sqli.js
@@ -51,6 +53,9 @@ jobs:
           python3 scripts/init_lab.py
           docker compose config --quiet
           sh -n gateway/entrypoint-wafbench.sh
+          sh -n gateway/rotate-audit.sh
+          sh -n gateway/live/start.sh
+          docker compose -f compose.live.yaml config --quiet
           python3 -m compileall -q scripts tests
 
       - name: Verify live ModSecurity gateway (DetectionOnly and Blocking)
@@ -60,6 +65,22 @@ jobs:
           python3 scripts/demo_waf.py --mode waf --docker-audit --assert-engine DetectionOnly
           WAF_RULE_ENGINE=On docker compose up -d --wait --wait-timeout 90 --force-recreate --no-deps waf-gateway
           python3 scripts/demo_waf.py --mode waf --docker-audit --assert-engine Enabled
+
+      - name: Verify the site, custom rule, CRS families, tuning and restoration
+        run: |
+          make mode-detection
+          make rehearse
+          make verify
+
+      - name: Verify the interactive inspector and notebook
+        run: |
+          make live
+          curl -fsS http://localhost:18180/api/search?q=workspace
+          curl -fsS http://localhost:18181/api/live | python3 -c 'import json, sys; s=json.load(sys.stdin); assert s["ready"] and s["events"][0]["backend"]'
+
+      - name: Stop inspector
+        if: always()
+        run: make live-stop
 
       - name: Stop CI lab
         if: always()

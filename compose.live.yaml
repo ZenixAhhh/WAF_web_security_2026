@@ -1,0 +1,69 @@
+name: websec-live
+x-default: &base
+  restart: unless-stopped
+  stop_grace_period: 3s
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options:
+      max-size: 4m
+      max-file: "2"
+
+services:
+  notebook:
+    <<: *base
+    build:
+      context: ./live
+      target: notebook
+    read_only: true
+    tmpfs: [/tmp]
+    volumes: [notes:/data]
+    networks: [backend]
+    healthcheck: &check
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health',timeout=2)"]
+      interval: 8s
+      start_period: 2s
+      timeout: 4s
+      retries: 5
+  gateway:
+    <<: *base
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile.live
+    environment:
+      MANUAL_MODE: "1"
+      NGINX_WORKER_PROCESSES: "2"
+    ports: ["127.0.0.1:18180:80"]
+    volumes: [audit:/var/log/modsec, policy:/policy]
+    networks: [backend, front]
+    depends_on:
+      notebook:
+        condition: service_healthy
+    healthcheck:
+      <<: *check
+      test: ["CMD", "curl", "-fsS", "http://localhost/health"]
+  console:
+    <<: *base
+    build:
+      context: ./live
+      target: console
+    read_only: true
+    tmpfs: [/tmp]
+    ports: ["127.0.0.1:18181:8000"]
+    networks: [front]
+    volumes:
+      - audit:/audit:ro
+      - policy:/policy
+      - ./scripts/audit_parser.py:/srv/audit_parser.py:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck: *check
+networks:
+  backend:
+    internal: true
+  front: {}
+volumes:
+  notes: {}
+  audit: {}
+  policy: {}

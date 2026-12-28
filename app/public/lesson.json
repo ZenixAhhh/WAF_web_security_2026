@@ -1,0 +1,5 @@
+[
+  {"id":"normal","name":"Normal search","text":"Library opening hours"},
+  {"id":"html","name":"XSS rule family","text":"<script type=\"application/json\">{}</script>"},
+  {"id":"sql","name":"SQL injection rule family","text":"SELECT COUNT(*) FROM books"}
+]

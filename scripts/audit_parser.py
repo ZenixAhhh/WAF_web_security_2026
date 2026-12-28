@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 INBOUND_EVAL_RULE = 949110
 OUTBOUND_EVAL_RULE = 959100
 META_RULES = {INBOUND_EVAL_RULE, OUTBOUND_EVAL_RULE, 980130, 980140, 980170}
-NON_DETECTION_RULE_IDS = META_RULES | {1000005, 1000100}
+NON_DETECTION_RULE_IDS = META_RULES | {1000005, 1000100, 1000200}
 
 _TOTAL_SCORE = re.compile(r"Total (?:Inbound |Outbound )?Score:\s*(\d+)", re.IGNORECASE)
 _MATCHED_VAR = re.compile(r"found within ([A-Z_]+(?::[^:\s]+)?)")
@@ -45,11 +45,6 @@ def is_valid_detection_rule(rule_id: Any) -> bool:
     return True
 
 
-def _message_text(msg: Dict[str, Any]) -> str:
-    details = msg.get("details", {}) or {}
-    return f"{msg.get('message', '')} {details.get('data', '')}"
-
-
 def _rule_id(msg: Dict[str, Any]) -> Optional[int]:
     raw = (msg.get("details", {}) or {}).get("ruleId")
     try:
@@ -58,36 +53,30 @@ def _rule_id(msg: Dict[str, Any]) -> Optional[int]:
         return None
 
 
-def extract_scores(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
-    """Extract (inbound_score, outbound_score) from ModSecurity rule messages."""
-    inbound, outbound = 0, 0
-    fallback_inbound = 0
+def _scores(messages):
+    """Prefer CRS evaluations. Never interpret raw matched data as a score."""
+    totals = [None, None]
+    estimates = [0, 0]
     for msg in messages:
-        match = _TOTAL_SCORE.search(_message_text(msg))
-        if match:
-            score = int(match.group(1))
-            rid = _rule_id(msg)
-            text = msg.get("message", "").lower()
-            if rid == OUTBOUND_EVAL_RULE or "outbound" in text:
-                outbound = max(outbound, score)
-            else:
-                inbound = max(inbound, score)
-            continue
-
         rid = _rule_id(msg)
-        if is_valid_detection_rule(rid):
-            details = msg.get("details", {}) or {}
-            sev_raw = str(details.get("severity") or "").strip().upper()
-            pts = _SEVERITY_POINTS.get(sev_raw, 0)
-            if pts == 0 and rid is not None and rid >= 1000000:
-                msg_lower = _message_text(msg).lower()
-                if any(tok in msg_lower for tok in ("attack", "ssrf", "block", "attempt", "detected")):
-                    pts = 5
-            fallback_inbound += pts
+        if rid in (INBOUND_EVAL_RULE, OUTBOUND_EVAL_RULE):
+            direction = int(rid == OUTBOUND_EVAL_RULE)
+            match = _TOTAL_SCORE.search(msg.get("message", ""))
+            if match:
+                totals[direction] = max(totals[direction] or 0, int(match.group(1)))
+        elif rid == 1000001:
+            estimates[0] += 5  # Fixed contribution in custom.conf
+        elif is_valid_detection_rule(rid) and 912000 <= rid < 960000:
+            direction = int(rid >= 950000)
+            severity = str(msg.get("details", {}).get("severity", "")).strip().upper()
+            estimates[direction] += _SEVERITY_POINTS.get(severity, 0)
+    return tuple((n, "evaluation") if n is not None else (e, "estimate" if e else "none")
+                 for n, e in zip(totals, estimates))
 
-    if inbound == 0 and fallback_inbound > 0:
-        inbound = fallback_inbound
-    return inbound, outbound
+
+def extract_scores(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
+    inbound, outbound = _scores(messages)
+    return inbound[0], outbound[0]
 
 
 def identify_root_rule(messages: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[str], Optional[str], Optional[str]]:
@@ -126,10 +115,14 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
         return None
 
     for key in ("request", "response", "producer"):
-        if not isinstance(txn.get(key, {}), dict):
+        if not isinstance(txn.get(key), dict):
             return None
     req = txn.get("request", {}) or {}
-    headers = req.get("headers", {}) or {}
+    if (not all(isinstance(req.get(k), str) and req[k] for k in ("method", "uri"))
+            or type(txn["response"].get("http_code")) is not int
+            or not isinstance(txn["producer"].get("secrules_engine"), str)):
+        return None
+    headers = req.get("headers", {})
     if not isinstance(headers, dict):
         return None
     messages = txn.get("messages", []) or []
@@ -159,7 +152,7 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
             matched_rule_ids.append(rid)
 
     root_id, root_name, payload_snippet, matched_var = identify_root_rule(messages)
-    inbound_score, outbound_score = extract_scores(messages)
+    (inbound_score, inbound_source), (outbound_score, outbound_source) = _scores(messages)
 
     producer = txn.get("producer", {}) or {}
     engine_mode = producer.get("secrules_engine")
@@ -184,6 +177,8 @@ def parse_audit_record(json_str: str) -> Optional[Dict[str, Any]]:
         "root_rule_name": root_name,
         "inbound_score": inbound_score,
         "outbound_score": outbound_score,
+        "inbound_source": inbound_source,
+        "outbound_source": outbound_source,
         "disruptive_action": disruptive_action,
         "waf_engine_mode": engine_mode,
         "waf_http_code": waf_http_code,
@@ -201,6 +196,8 @@ def parse_audit_lines(lines: Iterable[str]) -> Dict[str, Dict[str, Any]]:
     for line in lines:
         rec = parse_audit_record(line)
         if rec and rec.get("correlation_id"):
+            if rec["correlation_id"] in by_cid:
+                raise ValueError("Duplicate audit request ID: " + rec["correlation_id"])
             by_cid[rec["correlation_id"]] = rec
     return by_cid
 
@@ -211,7 +208,7 @@ def _format_summary(rec: Dict[str, Any]) -> str:
     return (
         f"{rec['method'] or '?':<5} {rec['uri'] or '-':<40} "
         f"code={rec['waf_http_code']} engine={rec['waf_engine_mode'] or '?':<13} "
-        f"action={rec['disruptive_action']:<5} score={rec['inbound_score']:<3} "
+        f"action={rec['disruptive_action']:<5} score={rec['inbound_score']}({rec['inbound_source']}) "
         f"rules=[{rules}] id={cid}"
     )
 
@@ -220,29 +217,48 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stdin", action="store_true", help="Read JSON audit lines from stdin")
     parser.add_argument("--file", type=Path, help="Read JSON audit lines from a file")
+    parser.add_argument("--classroom", action="store_true", help="Compact route and rule view without query strings")
     parser.add_argument("--json", action="store_true", help="Output parsed records as JSON lines")
     args = parser.parse_args()
 
     if args.file:
-        lines: Iterable[str] = args.file.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines: Iterable[str] = args.file.open(encoding="utf-8", errors="replace")
     elif args.stdin or not sys.stdin.isatty():
         lines = sys.stdin
     else:
         parser.print_help()
         return
 
-    count = 0
+    from collections import deque
+    recent = deque(maxlen=16)
+    count = invalid = 0
     for line in lines:
         rec = parse_audit_record(line)
         if not rec:
+            invalid += 1
             continue
         count += 1
-        if args.json:
+        if args.classroom:
+            route = rec["uri"].partition("?")[0]
+            if route in ("/public/lesson.html", "/search") and rec["correlation_id"]:
+                rules = ",".join(map(str, rec["matched_rule_ids"])) or "-"
+                score = str(rec["inbound_score"]) + ("~" if rec["inbound_source"] == "estimate" else "")
+                recent.append(f"{rec['correlation_id'][:8]:<9} {rec['waf_http_code']:<4} "
+                              f"{rec['waf_engine_mode']:<14} {rec['disruptive_action']:<6} {score:<5} {rules}")
+        elif args.json:
             print(json.dumps(rec))
         else:
             print(_format_summary(rec))
-    if count == 0 and not args.json:
-        print("No valid ModSecurity JSON audit records found.")
+    if args.classroom:
+        print("Recent gateway events   |   Match the ID prefix to the left terminal")
+        print("ID        HTTP Engine         Action Score Rule IDs")
+        print("\n".join(recent) if recent else "Waiting for classroom requests. Direct traffic skips this gateway.")
+    if args.file:
+        lines.close()
+    if invalid:
+        print(f"Ignored {invalid} invalid audit line(s)", file=sys.stderr)
+    if count == 0:
+        sys.exit("No usable audit records" if invalid else "Empty audit stream")
 
 
 if __name__ == "__main__":

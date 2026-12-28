@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>USTH docs</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script defer src="/ui.js"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="paper" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6ZM14 2v6h6M8 12h8m-8 4h6"/></symbol>
+  <symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3.1 6.5 7.1 1-5.1 5 1.2 7-6.3-3.3-6.3 3.3 1.2-7-5.1-5 7.1-1Z"/></symbol>
+  <symbol id="pen" viewBox="0 0 24 24"><path d="m9 16 1-4L20 2l3 3-10 10-4 1ZM13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-8"/></symbol>
+  <symbol id="bell" viewBox="0 0 24 24"><path d="M4 16c2-2 1-6 2-9a6.5 6.5 0 0 1 12 0c1 3 0 7 2 9l1 2H3ZM10 21q2 2 4 0M12 2v2"/></symbol>
+  <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
+  <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+</svg>
+<header>
+  <div class="utility"><div class="wrap">
+    <button id="home" data-t="home">Trang chủ</button>
+    <button id="help" data-t="help">Hướng dẫn</button>
+    <div class="langs"><button id="en" lang="en">EN</button><button id="vi" lang="vi">VI</button></div>
+  </div></div>
+  <div class="wrap navbar">
+    <a class="brand" href="/" aria-label="USTH docs">
+      <svg viewBox="0 0 159 68" aria-hidden="true">
+        <path fill="#273896" d="M.5 35h8.4v17.3c0 11.1 14.7 11.1 14.7 0V35h8.3v17c0 21.1-31.4 21.1-31.4 0ZM63 35l-7 7H46q-2.5 0-2.5 2c0 4.7 18.4 1.7 18.4 13.8 0 6.3-4.7 9.6-11.8 9.6H31.8l7.4-7.3h11.5q3 0 3-2.1c0-4.7-18.4-1.9-18.4-13.6Q35.3 35 47 35ZM67 35h23v7H79v25.4h-8V42H60ZM93 35h8v12h14V35h8v32.4h-8V54h-14v13.4h-8ZM136.8 35l19-13.7v8q0 3-3.4 5.4l-6.6 4.4v6.2q0 3.6-3 5.2l-6 3.6Z"/>
+        <path fill="#ed1d24" d="M136.8 33 117 20.4q-2-1.4-2-4V7.7l17.4 11.4q4.4 2.5 4.4 6V17q0-3 3.1-5.1L158.3 0v9.2q0 2.6-2.7 4.3l-18.8 12.3Z"/>
+      </svg>
+      <span>docs</span>
+    </a>
+    <nav>
+      <button id="all" data-t="all">Tất cả ghi chú</button>
+      <button id="stars" data-t="stars">Đã đánh dấu</button>
+      <button id="create" data-t="create">Ghi chú mới</button>
+    </nav>
+    <div class="tools">
+      <button id="alerts" class="icon"><svg><use href="#bell"/></svg><i hidden></i></button>
+      <button id="account">Đăng nhập</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div class="hero">
+    <div class="wrap banner">
+      <div class="intro">
+        <h1 data-t="heading">Sổ tay học tập</h1>
+        <form id="find">
+          <svg class="ico"><use href="#search"/></svg>
+          <input type="search" id="query" name="q" maxlength="1024" aria-label="Tìm kiếm">
+          <button data-t="search">Tìm kiếm</button>
+        </form>
+      </div>
+      <svg class="illustration" viewBox="0 0 400 216" aria-hidden="true">
+        <g fill="none" stroke="#afc8ff" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="210" cy="124" r="111" opacity=".24"/>
+          <circle cx="210" cy="124" r="95" stroke-dasharray="3 7" opacity=".4"/>
+          <path d="M35 177H377M68 185h52m142 0h76M85 61h10m-5-5v10m230-38v10m-5-5h10M52 116h14m-7-7v14m289-16h14m-7-7v14" opacity=".65"/>
+          <g stroke-width="2">
+            <path fill="#2543a5" d="m110 92 138-12 65 22v65l-140 10-63-25Z"/>
+            <path fill="#c9d9ff" d="m173 119 140-12q-9 10 0 20l-140 11Zm0 30 140-12q-9 10 0 21l-140 11Z"/>
+            <path d="m110 119 63 24 140-11m-140-21v65m-52-42 38 14m-38-42 18 7"/>
+            <path fill="#4b6dce" d="m105 94 67 18 145-12-63-20Z"/>
+            <path fill="#f8faff" d="m105 88 67 17 143-12-1 5-142 12-67-17Z"/>
+            <path fill="#fff" d="M108 89q45-19 76-4 40-22 104-23l26 31q-84-5-142 13Z"/>
+            <path d="m184 85-12 21m23-19q35-15 84-17m-81 22q32-12 89-15m-128 13-19-4m12 8-17-4"/>
+            <path fill="#ef3139" stroke="#fb7880" d="m253 90 15-1v35l-7-6-8 7Z"/>
+            <g transform="rotate(24 241 75)">
+              <path fill="#ffce56" stroke="#ffe5a2" d="M234 15h13v66l-6 15-7-15Z"/>
+              <path stroke="#fff" d="M234 25h13m-6 6v45"/>
+              <path fill="#ed3644" stroke="#ff858a" d="M234 15v-4q0-4 4-4h5q4 0 4 4v4Z"/>
+            </g>
+          </g>
+        </g>
+      </svg>
+    </div>
+  </div>
+  <div class="wrap workspace">
+    <section class="library">
+      <div class="heading"><h2 id="count"></h2><button id="refresh" data-t="refresh">Xem tất cả</button></div>
+      <div id="list"></div>
+    </section>
+    <section class="editor">
+      <div class="heading"><svg class="ico"><use href="#pen"/></svg><h2 data-t="create">Ghi chú mới</h2></div>
+      <form id="write">
+        <label for="title" data-t="title">Tiêu đề</label>
+        <input id="title" name="title" maxlength="120" required>
+        <label for="body" data-t="body">Nội dung</label>
+        <textarea name="body" id="body" maxlength="2000" required></textarea>
+        <div class="actions"><span id="length">0 / 2000</span><button data-t="save">Lưu ghi chú</button></div>
+      </form>
+    </section>
+  </div>
+</main>
+<dialog id="auth">
+  <div class="heading"><h2 id="authTitle"></h2><button type="button" id="closeAuth" aria-label="Close">×</button></div>
+  <form id="login" method="post" action="/api/login" autocomplete="off">
+    <label for="username" data-t="username">Tên đăng nhập</label>
+    <input name="username" id="username" required maxlength="120" autocomplete="username">
+    <label for="password" data-t="password">Mật khẩu</label>
+    <input type="password" id="password" name="password" required maxlength="128" autocomplete="current-password">
+    <p class="authHelp" data-t="lab"></p>
+    <button class="primary" data-t="account">Đăng nhập</button>
+  </form>
+  <div id="signed" hidden><p data-t="adminInfo"></p><button class="primary" id="logout" data-t="logout">Đăng xuất</button></div>
+  <p id="authError" role="alert"></p>
+</dialog>
+<dialog id="popup"><div class="heading"><h2 id="topic"></h2><button id="close" aria-label="Đóng">×</button></div><div id="info"></div></dialog>
+</body>
+</html>

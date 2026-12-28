@@ -1,9 +1,14 @@
+x-logging: &bounded-logs
+  driver: local
+  options:
+    max-size: "5m"
+    max-file: "2"
+
 services:
   # ============================================================================
   # 1. WAF GATEWAY (Nginx + ModSecurity v3 + OWASP CRS v4)
   # ============================================================================
   waf-gateway:
-    container_name: wb-gateway
     build:
       context: ./gateway
       dockerfile: Dockerfile
@@ -18,6 +23,7 @@ services:
       - BACKEND_HOST=vulnerable-app
       - BACKEND_PORT=3000
       - MANUAL_MODE=1
+      - AUDIT_MAX_BYTES=${AUDIT_MAX_BYTES:-8388608}
     volumes:
       - waf_audit_logs:/var/log/modsec
     networks:
@@ -31,13 +37,13 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+    logging: *bounded-logs
     restart: unless-stopped
 
   # ============================================================================
   # 2. VULNERABLE TARGET APPLICATION (Node.js 20 / Express)
   # ============================================================================
   vulnerable-app:
-    container_name: wb-app
     build:
       context: ./app
       dockerfile: Dockerfile
@@ -58,10 +64,7 @@ services:
       - DB_USER=${APP_DB_USER:-app_user}
       - DB_PASSWORD=${APP_DB_PASSWORD:-app_secret_pass}
       - MOCK_SERVICE_URL=http://mock-internal:8080
-      - APP_ACCESS_LOG_FILE=/var/log/app/access.log
       - RESET_AUTH_TOKEN=${RESET_AUTH_TOKEN:-}
-    volumes:
-      - app_access_logs:/var/log/app
     networks:
       - frontend-net
       - backend-net
@@ -76,13 +79,13 @@ services:
       timeout: 2s
       retries: 12
       start_period: 5s
+    logging: *bounded-logs
     restart: unless-stopped
 
   # ============================================================================
   # 3. TARGET DATABASE (PostgreSQL 16)
   # ============================================================================
   app-db:
-    container_name: wb-app-db
     image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       - POSTGRES_DB=${APP_DB_NAME:-vulnerable_db}
@@ -100,13 +103,13 @@ services:
       timeout: 2s
       retries: 12
       start_period: 5s
+    logging: *bounded-logs
     restart: unless-stopped
 
   # ============================================================================
   # 4. MOCK INTERNAL SERVICE (Private HTTP Target for SSRF)
   # ============================================================================
   mock-internal:
-    container_name: wb-mock
     build:
       context: ./mock-internal
       dockerfile: Dockerfile
@@ -123,6 +126,7 @@ services:
       timeout: 2s
       retries: 12
       start_period: 3s
+    logging: *bounded-logs
     restart: unless-stopped
 
 # ==============================================================================
@@ -141,5 +145,4 @@ networks:
 
 volumes:
   waf_audit_logs:
-  app_access_logs:
   app_db_data:
