@@ -34,9 +34,10 @@ def check(row, engine, profile, threshold, audited, direct=False):
     case, status, rec = row["case"], row["status"], row.get("audit")
     if row["error"]:
         return row["error"]
+    app_status = case.get("expected_app_status", 200)
     if not audited:
-        if (direct or case["label"] == "benign") and status != 200:
-            return "expected HTTP 200"
+        if (direct or case["label"] == "benign") and status != app_status:
+            return f"expected HTTP {app_status}"
         if status >= 500:
             return "server error"
         return None
@@ -52,7 +53,7 @@ def check(row, engine, profile, threshold, audited, direct=False):
         if family and not any(rule // 1000 == family for rule in rec["matched_rule_ids"]):
             return f"missing {family}xxx evidence"
     block = engine == "Enabled" and positive
-    expected_status, expected_action = (403, "block") if block else (200, "allow")
+    expected_status, expected_action = (403, "block") if block else (app_status, "allow")
     if status != expected_status or rec["disruptive_action"] != expected_action:
         return f"expected {expected_status}/{expected_action}"
     if positive and (not rec["root_rule_id"] or rec["inbound_score"] < threshold):

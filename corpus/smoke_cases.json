@@ -13,6 +13,7 @@
   },
   {
     "case_id": "SQLI-002",
+    "expected_app_status": 401,
     "family": "SQL Injection",
     "label": "malicious",
     "method": "POST",
