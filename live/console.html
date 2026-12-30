@@ -1,12 +1,9 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>USTH docs · WAF administration</title><link rel="stylesheet" href="/ui.css"><script src="/ui.js" defer></script></head>
+<title>Education WebApp · WAF administration</title><link rel="stylesheet" href="/ui.css"><script src="/ui.js" defer></script></head>
 <body><header><div class="brand">
-  <div class="wordmark" role="img" aria-label="USTH docs">
-    <svg viewBox="0 0 159 68" aria-hidden="true">
-        <path fill="#ffffff" d="M.5 35h8.4v17.3c0 11.1 14.7 11.1 14.7 0V35h8.3v17c0 21.1-31.4 21.1-31.4 0ZM63 35l-7 7H46q-2.5 0-2.5 2c0 4.7 18.4 1.7 18.4 13.8 0 6.3-4.7 9.6-11.8 9.6H31.8l7.4-7.3h11.5q3 0 3-2.1c0-4.7-18.4-1.9-18.4-13.6Q35.3 35 47 35ZM67 35h23v7H79v25.4h-8V42H60ZM93 35h8v12h14V35h8v32.4h-8V54h-14v13.4h-8ZM136.8 35l19-13.7v8q0 3-3.4 5.4l-6.6 4.4v6.2q0 3.6-3 5.2l-6 3.6Z"/>
-        <path fill="#ed1d24" d="M136.8 33 117 20.4q-2-1.4-2-4V7.7l17.4 11.4q4.4 2.5 4.4 6V17q0-3 3.1-5.1L158.3 0v9.2q0 2.6-2.7 4.3l-18.8 12.3Z"/>
-      </svg>
-    <b>docs</b>
+  <div class="wordmark" role="img" aria-label="Education WebApp">
+    <i class="edu-icon" aria-hidden="true"><img src="/education.png" alt=""></i>
+    <b>Education <em>WebApp</em></b>
   </div>
   <span>ModSecurity</span></div><span id="health">Connecting…</span></header>
 <main class="shell">
@@ -26,7 +23,7 @@
 <h2>Inspection mode</h2><div class="flex"><label>Engine<select id="mode"><option value="On">Blocking</option><option value="DetectionOnly">Detection only</option></select></label><label>Inbound threshold<input id="limit" type="number" min="1" max="20" step="1"></label></div>
 <p class="hint">Detection only logs matches. In Blocking mode, a Deny rule blocks a match even below the threshold.</p>
 <div class="row"><h2>Custom rules</h2><button class="secondary" id="add">+ Add rule</button></div>
-<p class="hint">Each rule looks for text anywhere in the field, regardless of case. Use 1–40 characters (A–Z, 0–9, hyphen or underscore). Limit of 20 rules.</p>
+<p class="hint">Rules ignore case and match whole terms. For example, cat matches Cat and cat-food but skips catalog and cat_food. Use 1–40 characters (A–Z, 0–9, hyphen or underscore). Limit of 20 rules.</p>
 <div id="rules"></div>
 <div class="row actions"><button id="reset" class="secondary">Reload active</button><button id="apply">Apply policy</button></div>
 <p id="feedback" role="status"></p>

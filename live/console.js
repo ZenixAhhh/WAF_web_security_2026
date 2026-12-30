@@ -33,7 +33,7 @@ function evidence(item) {
   heading.append(node('h2','Request details'),node('span',timestamp(item,true),'hint'));
   const id=node('code',item.id);
   const mode=item.mode==='Enabled'?'Blocking':'Detection only';
-  const backend=item.backend?'USTH docs responded':'No app response recorded';
+  const backend=item.backend?'Education WebApp responded':'No app response recorded';
   const source=item.source==='none'?'No CRS score reported':(item.source==='estimate'?'Estimated score ':'Inbound score ')+item.score;
   const meta=node('p',mode+' · '+backend+' · Policy '+suffix(item.rev),'hint');
   const facts=node('p',source+(item.threshold?' · Threshold '+item.threshold:'')+(item.field?' · '+item.field:''));
@@ -85,7 +85,7 @@ $('follow').onclick=follow;
 $('export').onclick=()=>{
   const link=document.createElement('a');
   const payload={exportedAt:new Date().toISOString(),activePolicy:data.policy,events:filtered()};
-  link.download='USTH-docs-'+Date.now()+'.json';
+  link.download='Education-WebApp-'+Date.now()+'.json';
   link.href=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}));
   link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),1000);

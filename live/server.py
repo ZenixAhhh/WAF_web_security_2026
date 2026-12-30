@@ -68,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, status, value, mime="application/json"):
         raw = value if isinstance(value, bytes) else json.dumps(value).encode()
         self.send_response(status)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Type", mime if mime.startswith("image/") else mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -92,6 +92,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/favicon.ico":
                 return self.send(204, b"")
             assets = {"/": (ROLE+".html", "text/html"), "/ui.css": ("ui.css", "text/css"),
+                      "/education.png": ("education.png", "image/png"),
                       "/ui.js": (ROLE+".js", "text/javascript")}
             if ADMIN and path == "/api/crs":
                 return self.send(200, control.builtin_rules())

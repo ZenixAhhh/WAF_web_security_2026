@@ -1,14 +1,14 @@
 # WebSec | Interactive ModSecurity inspector
 
-Run `make live` from the repository root with Docker Compose v2 and GNU Make. Open [USTH docs](http://localhost:18180/) and [WAF administration](http://localhost:18181/) in separate tabs. Use USTH docs for search, creation and deletion. The default language is Vietnamese. Select EN in the top bar for English. Starred note IDs and the language choice stay in the current browser. Use WAF administration for traffic, audit exports and policy changes. Neither site embeds the other. Both ports bind to loopback. The inspector is a local single-user tool. Anyone with access to these ports can view the notebook or change the policy. Use non-sensitive data and keep these ports private.
+Run `make live` from the repository root with Docker Compose v2 and GNU Make. Open [Education WebApp](http://localhost:18180/) and [WAF administration](http://localhost:18181/) in separate tabs. Use Education WebApp for search, creation and deletion. The default language is Vietnamese. Select EN in the top bar for English. Starred note IDs and the language choice stay in the current browser. Use WAF administration for traffic, audit exports and policy changes. Neither site embeds the other. Both ports bind to loopback. The inspector is a local single-user tool. Anyone with access to these ports can view the notebook or change the policy. Use non-sensitive data and keep these ports private.
 
-## Docs administrator
+## Education WebApp administrator
 
-Run `make docs-admin` in your private WSL terminal after `make live`. Each call issues a fresh password for `admin` and revokes existing Docs sessions. The operator sees the password once. Use this local account only. Avoid showing the terminal during a presentation.
+Run `make docs-admin` in your private WSL terminal after `make live`. Each call issues a fresh password for `admin` and revokes existing Education WebApp sessions. The operator sees the password once. Use this local account only. Avoid showing the terminal during a presentation.
 
 Guests can read, search or create notes. Deletion requires an admin session. Choose Sign in on port 18180, then select Admin to sign out. The page keeps its temporary token in memory. Reloading clears the tab session. The server checks expiry after 30 minutes. The local app limits failed sign-in attempts to eight per minute across the instance. This account controls notes only. The separate WAF console remains a loopback-only operator tool.
 
-Filter Live traffic by `/api/login`. Check the source of each decision. Invalid credentials return 401 from Docs. A WAF intervention should show Blocked, its rule IDs and no app marker. Compare these with a successful 200 sign-in. For XSS pattern detection use Search. Use only practice data. Rule logs may include fragments of matched input.
+Filter Live traffic by `/api/login`. Check the source of each decision. Invalid credentials return 401 from Education WebApp. A WAF intervention should show Blocked, its rule IDs and no app marker. Compare these with a successful 200 sign-in. For XSS pattern detection use Search. Use only practice data. Rule logs may include fragments of matched input.
 
 ## Use the inspector
 
@@ -26,7 +26,7 @@ Open **WAF settings** and scroll to **OWASP Core Rule Set**. The gateway exports
 ## Evidence and limits
 
 - **Passed** means the notebook responded without a logged match. **Observed** means it responded with at least one match. **Blocked** requires a recorded intervention without the notebook marker. **App error** identifies an error returned by the notebook. **Unverified** indicates insufficient or inconsistent evidence. A missing record is never proof of a block. Correlate by ID.
-- **941xxx** and **942xxx** are XSS and SQL injection rule families. **949110** is the inbound score evaluation. A tilde denotes an estimate. Local word rules do not contribute CRS points. The rule builder supports 20 case-insensitive rules on search, title or text. Each term is enclosed in regex word boundaries (\b). For example, cat matches Cat and cat-food, but not catalog, cat2 or cat_food. It accepts ASCII letters, digits, underscores and hyphens. The installed directives show the actual generated rules.
+- **941xxx** and **942xxx** are XSS and SQL injection rule families. **949110** is the inbound score evaluation. A tilde denotes an estimate. Local word rules do not contribute CRS points. The rule builder supports 20 case-insensitive rules on search, title or text. An adjacent letter, digit or underscore prevents a match. The renderer uses word boundaries and checks the neighbour explicitly at a leading or trailing hyphen. For example, cat matches Cat and cat-food, but not catalog, cat2 or cat_food. It accepts ASCII letters, digits, underscores and hyphens. The installed directives show the actual generated rules.
 - The console shows up to 100 recent notebook API transactions from a bounded window of the audit logs. The transaction ID ends with the policy revision and threshold. Events can age out. The export contains the filtered history and current policy. Review it before sharing. Raw gateway logs can include user input.
 - This tool covers this local notebook. It does not execute submitted SQL or markup. The inspector runs independently of the older four-service stack below.
 

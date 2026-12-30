@@ -1,8 +1,11 @@
 *{box-sizing:border-box}body{margin:0;background:#f1f4f8;color:#192d43;font:14px/1.5 system-ui,sans-serif}header,.row,.flex,.brand,.bar,nav{display:flex;align-items:center;gap:12px}header,.row{justify-content:space-between}header{padding:6px max(4%,calc((100% - 1370px)/2));background:#11283d;color:white}
 .brand{gap:17px}
-.wordmark{width:98px;color:white}
-.wordmark svg{width:100%;display:block}
-.wordmark b{display:block;text-align:center;width:78%;font:700 12px/14px "Segoe UI",Arial,sans-serif;letter-spacing:2px}
+.wordmark{display:flex;align-items:center;gap:9px;text-decoration:none;flex:none;font:750 19px/1.04 "Segoe UI",Arial,sans-serif;letter-spacing:-.4px}
+.wordmark em{display:block;font:600 15px/1.15 "Segoe UI",Arial,sans-serif;letter-spacing:.35px;color:var(--accent)}
+.edu-icon{display:block;width:50px;height:50px;flex:none;overflow:hidden;border-radius:12px;background:white}
+.edu-icon img{display:block;width:92px;max-width:none;transform:translate(-21px,-16px)}
+.wordmark{--accent:#83c8ff}
+@media(max-width:410px){.wordmark{font-size:16px;gap:6px}.wordmark em{font-size:13px}#health{font-size:12px;text-align:right}}
 .brand span{font-size:14px;color:#aec2d7;border-left:1px solid #486079;padding-left:14px;font-weight:500}
 #health{color:#ffce82;font-weight:600}
 #health.online{color:#72e7bb}

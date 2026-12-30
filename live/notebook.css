@@ -19,10 +19,12 @@ header{background:white;position:relative;z-index:2;box-shadow:0 1px 7px #10295b
 .langs button:first-child{border-radius:2px 0 0 2px}
 .langs button:last-child{border-radius:0 2px 2px 0}
 .langs button[aria-pressed=true]{background:var(--red);color:white}
+.brand{display:flex;align-items:center;gap:9px;text-decoration:none;flex:none;font:750 19px/1.04 "Segoe UI",Arial,sans-serif;letter-spacing:-.4px}
+.brand em{display:block;font:600 15px/1.15 "Segoe UI",Arial,sans-serif;letter-spacing:.35px;color:var(--accent)}
+.edu-icon{display:block;width:50px;height:50px;flex:none;overflow:hidden;border-radius:12px;background:white}
+.edu-icon img{display:block;width:92px;max-width:none;transform:translate(-21px,-16px)}
+.brand{color:#162d62;--accent:#106bcb}
 .navbar{height:80px;gap:48px}
-.brand{position:relative;width:159px;align-self:stretch;color:var(--blue);text-decoration:none;flex:none}
-.brand svg{width:100%;position:absolute;top:-19px;left:0}
-.brand span{position:absolute;top:48px;left:0;width:124px;text-align:center;font-size:15px;line-height:19px;letter-spacing:3px;font-weight:700}
 nav{gap:35px;height:100%;color:#111728}
 nav button{height:100%;position:relative;white-space:nowrap}
 nav button[aria-pressed=true]{color:var(--blue)}
@@ -82,11 +84,9 @@ dialog::backdrop{background:#10194066}
  .heading{padding:12px 16px}
 }
 @media(max-width:760px){
+ .brand{height:68px}
  .utility .wrap{gap:14px;font-size:12px}
  .navbar{flex-wrap:wrap;justify-content:space-between;height:auto;gap:0}
- .brand{width:120px;height:69px}
- .brand svg{top:-14px}
- .brand span{width:93px;top:37px;font-size:13px}
  nav{order:3;width:100%;height:46px;justify-content:space-between;gap:5px;font-size:13px}
  .banner{min-height:165px}
  .illustration{display:none}
@@ -99,8 +99,6 @@ dialog::backdrop{background:#10194066}
  h2{font-size:18px}
 }
 @media(max-width:410px){
- .brand svg{top:0}
- .brand span{top:50px}
  .utility .wrap{gap:16px}
  nav{font-size:12px}
 }
@@ -112,3 +110,5 @@ dialog::backdrop{background:#10194066}
 .authHelp{font-size:13px;color:var(--muted)}
 #authError{color:#b22035;margin:10px 24px 18px}
 @media(max-width:980px){.navbar,nav{gap:14px}.tools{gap:6px}#account{padding:8px 10px;font-size:14px}}
+
+@media(max-width:410px){.navbar{gap:0}.tools{gap:4px}.brand{gap:4px;font-size:16px}.brand em{font-size:13px}#account{padding:7px;font-size:13px}}
